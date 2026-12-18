@@ -343,7 +343,7 @@ export class ArrowSystem {
           a.stuck = true;
           a.mesh.position.copy(eh.point);
           a.mesh.lookAt(eh.point.clone().add(dir));
-          const res = this.enemies.applyHit(eh, { type: 'arrow', dir: dir.clone(), power: Math.min(1, speed / 70), arrowMesh: a.mesh });
+          const res = this.enemies.applyHit(eh, { type: 'arrow', dir: dir.clone(), power: Math.min(1, speed / 70), arrowMesh: a.mesh, attacker: a.owner });
           this.onImpact?.('flesh', eh.point, { ...res, part: eh.part, power: a.power, alive: eh.enemy.alive });
           a.inBody = true; // the body owns it now: never recycled by the arrow cap
           continue;

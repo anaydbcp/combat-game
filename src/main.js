@@ -8,7 +8,7 @@ import { createAudio } from './audio.js';
 import { EnemyManager, MAX_PARTY, PARTY_SIZES, FACTIONS } from './enemy.js';
 import { ScreenBlood } from './screen-blood.js';
 import { Sparks } from './sparks.js';
-import { Multiplayer, PVP } from './multiplayer.js';
+import { Multiplayer, TOUGHNESS, DUEL_REGEN } from './multiplayer.js';
 
 const BASE = import.meta.env.BASE_URL;
 
@@ -58,23 +58,24 @@ const vignette = document.getElementById('vignette');
 const hint = document.getElementById('hint');
 const tally = document.getElementById('tally');
 const banner = document.getElementById('banner'), bannerBig = banner.querySelector('.big'), bannerSmall = banner.querySelector('.small');
-player.canRespawn = () => enemies.mode !== 'war'; // a faction war is fought to the end
+player.canRespawn = () => (mp.active ? mp.rules.respawn : enemies.mode !== 'war'); // a faction war is fought to the end (online: the host says)
 let deaths = 0;
 const slots = { sword: document.getElementById('slot-1'), bow: document.getElementById('slot-2'), spear: document.getElementById('slot-3'), hammer: document.getElementById('slot-4') };
 overlay.addEventListener('click', (e) => { if (!e.target.closest('[data-ui]')) input.lock(); });
 
-// Escape menu: the mode (fight them / faction war), how many, and (in a war) whose side you're on — or watch.
+// Escape menu: online (host / join), the mode (fight them / faction war / duel), how many, the host's rules, and
+// (in a war) whose side you're on — or watch. Online, the HOST decides the game; everyone picks their own side.
 const partyEl = document.getElementById('party');
 partyEl.innerHTML = `
   <div class="row"><div class="plabel">ONLINE</div>
     <div class="opts" id="netOpts">
-      <button id="netHost">HOST A DUEL</button><input id="netCode" maxlength="5" placeholder="CODE" spellcheck="false"><button id="netJoin">JOIN</button>
+      <button id="netHost">HOST</button><input id="netCode" maxlength="5" placeholder="CODE" spellcheck="false"><button id="netJoin">JOIN</button>
       <button id="netCopy">COPY INVITE LINK</button><button id="netLeave">LEAVE</button>
     </div></div>
   <div class="row" id="nameRow"><div class="plabel">NAME</div><input id="nameIn" maxlength="16" spellcheck="false"></div>
   <div class="pnote" id="netNote"></div>
   <div class="row" id="modeRow"><div class="plabel">MODE</div>
-    <div class="opts" id="modeOpts"><button data-mode="fight">FIGHT THEM</button><button data-mode="war">FACTION WAR</button></div></div>
+    <div class="opts" id="modeOpts"><button data-mode="fight">FIGHT THEM</button><button data-mode="war">FACTION WAR</button><button data-mode="pvp">DUEL</button></div></div>
   <div class="row" id="fightOpts"><div class="plabel">ENEMIES</div><div class="opts" id="partyOpts"></div></div>
   <div id="warOpts">
     <div class="row"><div class="plabel" style="color:${FACTIONS.red.css}">RED</div><div class="opts" id="redOpts"></div></div>
@@ -82,14 +83,19 @@ partyEl.innerHTML = `
     <div class="row"><div class="plabel">YOU</div>
       <div class="opts" id="sideOpts"><button data-side="spectate">SPECTATE</button><button data-side="red">JOIN RED</button><button data-side="blue">JOIN BLUE</button></div></div>
   </div>
+  <div class="row" id="rulesRow"><div class="plabel">RULES</div>
+    <div class="opts" id="ruleOpts"><button data-rule="friendlyFire"></button><button data-rule="respawn"></button><button data-rule="toughness"></button></div></div>
   <div class="pnote"></div>`;
 const partyNote = partyEl.querySelector('.pnote:not(#netNote)');
 const netNote = partyEl.querySelector('#netNote');
-// online duels (multiplayer.js): host a room or join one by its code / an invite link
 const netEl = Object.fromEntries(['netHost', 'netCode', 'netJoin', 'netCopy', 'netLeave', 'nameIn'].map((id) => [id, partyEl.querySelector('#' + id)]));
 netEl.nameIn.value = mp.name;
 netEl.nameIn.addEventListener('change', () => { mp.setName(netEl.nameIn.value); netEl.nameIn.value = mp.name; });
-netEl.netHost.addEventListener('click', (e) => { e.stopPropagation(); mp.setName(netEl.nameIn.value); mp.host(); renderParty(); });
+netEl.netHost.addEventListener('click', (e) => {
+  e.stopPropagation(); mp.setName(netEl.nameIn.value);
+  mp.host({ mode: enemies.mode, respawn: enemies.mode !== 'war' }); // the game you're in carries on, now with company
+  renderParty();
+});
 const joinTyped = () => { const c = netEl.netCode.value.trim(); if (c.length >= 4) { mp.setName(netEl.nameIn.value); mp.join(c); renderParty(); } };
 netEl.netJoin.addEventListener('click', (e) => { e.stopPropagation(); joinTyped(); });
 netEl.netCode.addEventListener('keydown', (e) => { if (e.key === 'Enter') joinTyped(); });
@@ -98,26 +104,34 @@ netEl.netCopy.addEventListener('click', (e) => {
   e.stopPropagation();
   navigator.clipboard?.writeText(mp.shareLink()).then(() => { netEl.netCopy.textContent = 'COPIED'; setTimeout(() => { netEl.netCopy.textContent = 'COPY INVITE LINK'; }, 1500); });
 });
-// in a room it's a duel: no AI, everyone much tougher. Leaving puts the saved mode back.
-let pvpOn = false;
-function syncPvp() {
-  const on = mp.active;
-  if (on !== pvpOn) {
-    pvpOn = on;
-    player.damageScale = on ? PVP.damage : 1;
-    player.bleedScale = on ? PVP.bleed : 1;
-    player.regenScale = on ? PVP.regen : 1;
-    enemies.mode = on ? 'pvp' : saved('mode', 'fight') === 'war' ? 'war' : 'fight';
-    applyMode();
+const savedMode = () => (saved('mode', 'fight') === 'war' ? 'war' : 'fight');
+const canSetUp = () => !mp.isClient; // solo, or the host
+// Into / out of a room. Leaving (or losing the host) puts you back in your own game.
+let wasOnline = false;
+mp.onChange = () => {
+  if (mp.active !== wasOnline) {
+    wasOnline = mp.active;
+    if (!mp.active) {
+      if (enemies.puppet || enemies.mode === 'pvp') { enemies.puppet = false; enemies.mode = savedMode(); applyMode(); }
+    } else if (mp.isClient) enemies.puppet = true; // the host's meta sets the mode and starts us off
   }
   renderParty();
-}
-mp.onChange = syncPvp;
+};
+// The host's rules arrived (clients). reset: the host started over (or we just joined).
+mp.onRules = (rules, reset) => {
+  enemies.puppet = true;
+  const changed = enemies.mode !== rules.mode;
+  enemies.mode = rules.mode;
+  if (reset || changed) applyMode();
+  renderParty();
+};
+// The host changed the game: start everyone over.
+function hostRestart() { applyMode(); mp.publishRules(true); }
 const chips = (el, value, onPick) => {
   for (const n of PARTY_SIZES) {
     const b = document.createElement('button');
     b.textContent = n; b.dataset.n = n;
-    b.addEventListener('click', (e) => { e.stopPropagation(); onPick(n); renderParty(); });
+    b.addEventListener('click', (e) => { e.stopPropagation(); if (!canSetUp()) return; onPick(n); mp.publishRules(); renderParty(); });
     el.appendChild(b);
   }
 };
@@ -125,40 +139,69 @@ chips(partyEl.querySelector('#partyOpts'), () => enemies.partySize, (n) => { ene
 for (const f of ['red', 'blue']) chips(partyEl.querySelector(`#${f}Opts`), null, (n) => { enemies.setFactionSize(f, n); localStorage.setItem('combat.' + f, String(n)); });
 partyEl.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', (e) => {
   e.stopPropagation();
-  if (enemies.mode === b.dataset.mode) return;
-  enemies.mode = b.dataset.mode; localStorage.setItem('combat.mode', enemies.mode);
-  applyMode(); renderParty();
+  const mode = b.dataset.mode;
+  if (enemies.mode === mode || !canSetUp() || (mode === 'pvp' && !mp.active)) return;
+  enemies.mode = mode;
+  if (mode !== 'pvp') localStorage.setItem('combat.mode', mode);
+  if (mp.active) { mp.rules.mode = mode; mp.rules.respawn = mode !== 'war'; } // a war is fought to the end (unless the host says)
+  hostRestart(); renderParty();
 }));
 partyEl.querySelectorAll('[data-side]').forEach((b) => b.addEventListener('click', (e) => {
   e.stopPropagation();
   if (enemies.playerSide === b.dataset.side) return;
   enemies.playerSide = b.dataset.side; localStorage.setItem('combat.side', enemies.playerSide);
-  applyMode(); renderParty();
+  if (mp.active) placeLocal(); // online: just you change sides, the battle goes on
+  else applyMode();
+  renderParty();
+}));
+const TOUGH_ORDER = Object.keys(TOUGHNESS);
+partyEl.querySelectorAll('[data-rule]').forEach((b) => b.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!mp.isHost) return;
+  const R = mp.rules, k = b.dataset.rule;
+  if (k === 'toughness') R.toughness = TOUGH_ORDER[(TOUGH_ORDER.indexOf(R.toughness) + 1) % TOUGH_ORDER.length];
+  else R[k] = !R[k];
+  mp.publishRules(); renderParty();
 }));
 function renderParty() {
   const war = enemies.mode === 'war', pvp = enemies.mode === 'pvp';
-  const st = mp.net.status, inRoom = st === 'online' || st === 'connecting';
+  const st = mp.net.status, inRoom = st === 'online' || st === 'connecting', host = mp.isHost && st === 'online', client = mp.isClient;
   const show = (el, on) => { el.style.display = on ? '' : 'none'; };
+  const $ = (q) => partyEl.querySelector(q);
   show(netEl.netHost, !inRoom); show(netEl.netCode, !inRoom); show(netEl.netJoin, !inRoom);
   show(netEl.netCopy, st === 'online'); show(netEl.netLeave, inRoom);
   netEl.netLeave.textContent = st === 'connecting' ? 'CANCEL' : 'LEAVE';
+  const R = mp.rules;
+  const ruleText = `${R.friendlyFire ? 'friendly fire on' : 'no friendly fire'} · ${R.respawn ? 'respawns' : 'no respawns'} · player hits ${R.toughness.toLowerCase()}`;
   netNote.textContent = st === 'connecting' ? (mp.net.isHost ? 'opening a room…' : `joining ${mp.net.code}…`)
     : st === 'error' ? `couldn't connect: ${mp.net.error}`
-    : st === 'online' ? `ROOM ${mp.net.code} · ${mp.playerCount === 1 ? 'just you so far: send the invite link' : `${mp.playerCount} fighters`} · no AI · everyone is much tougher, fights run long`
-    : 'host a duel, then send the invite link (or the code) to friends';
-  // in a room (or getting into one) the solo options go away
-  const solo = !pvp && st !== 'connecting';
-  for (const id of ['#modeRow', '#fightOpts', '#warOpts', '.pnote:not(#netNote)']) show(partyEl.querySelector(id), solo);
-  if (!solo) { overlay.querySelector('.go').textContent = 'CLICK TO PLAY'; return; }
+    : st === 'online' ? `ROOM ${mp.net.code} · ${mp.playerCount === 1 ? 'just you so far: send the invite link' : `${mp.playerCount} fighters`}`
+      + (client ? ` · the host runs the game: ${{ fight: 'CO-OP VS AI', war: 'FACTION WAR', pvp: 'DUEL' }[enemies.mode]} · ${ruleText}` : '')
+    : 'HOST your current game (anyone can join it), or JOIN with a code';
+  // only the host (or you, alone) sets the game up; everyone picks their own side in a war
+  const locked = client || st === 'connecting';
+  for (const el of partyEl.querySelectorAll('#modeOpts, #partyOpts, #redOpts, #blueOpts')) el.classList.toggle('locked', locked);
+  show($('#modeRow'), !locked);
+  show($('[data-mode="pvp"]'), mp.active);
+  $('[data-mode="fight"]').textContent = mp.active ? 'CO-OP' : 'FIGHT THEM';
+  show($('#rulesRow'), host);
+  if (host) {
+    $('[data-rule="friendlyFire"]').textContent = `FRIENDLY FIRE: ${R.friendlyFire ? 'ON' : 'OFF'}`;
+    $('[data-rule="respawn"]').textContent = `RESPAWNS: ${R.respawn ? 'ON' : 'OFF'}`;
+    $('[data-rule="toughness"]').textContent = `PLAYER HITS: ${R.toughness}`;
+  }
   partyEl.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === enemies.mode));
   partyEl.querySelectorAll('[data-side]').forEach((b) => b.classList.toggle('on', b.dataset.side === enemies.playerSide));
-  partyEl.querySelector('#fightOpts').style.display = war ? 'none' : '';
-  partyEl.querySelector('#warOpts').style.display = war ? '' : 'none';
+  show($('#fightOpts'), !war && !pvp && st !== 'connecting');
+  show($('#warOpts'), war && st !== 'connecting');
   for (const b of partyEl.querySelectorAll('#partyOpts button')) b.classList.toggle('on', +b.dataset.n === enemies.partySize);
   for (const f of ['red', 'blue']) for (const b of partyEl.querySelectorAll(`#${f}Opts button`)) b.classList.toggle('on', +b.dataset.n === enemies.factionSize[f]);
-  const alive = enemies.aliveCount;
-  partyNote.textContent = war
-    ? (player.ghost ? 'spectating: WASD fly · mouse look · Space up · C down · Shift faster · fought to the end, no respawns' : 'your side won\'t attack you (your blade still hurts them) · no respawns: fall and you watch')
+  const alive = client ? mp.meta?.alive ?? 0 : enemies.aliveCount;
+  const noBack = !player.canRespawn();
+  partyNote.textContent = pvp ? 'everyone against everyone · no AI'
+    : war
+      ? (player.ghost ? `spectating: WASD fly · mouse look · Space up · C down · Shift faster${noBack ? ' · fought to the end, no respawns' : ''}`
+        : `your side won't attack you (your blade still hurts them)${noBack ? ' · no respawns: fall and you watch' : ''}`)
     : alive > enemies.partySize ? `${alive} still standing · ${enemies.partySize} from the next wave`
     : enemies.partySize >= 4 ? 'a war party: a few fight you at once, the rest wait their turn' : '';
   overlay.querySelector('.go').textContent = player.ghost ? 'CLICK TO WATCH' : 'CLICK TO PLAY';
@@ -178,20 +221,25 @@ function setGhost(on) {
     spec.yaw = Math.PI; spec.pitch = -0.42;
   }
 }
-// Start over in the chosen mode (every mode / side change).
-function applyMode() {
+// Put the player back in: as a spectator (war, watching), or fresh on the field where the mode wants them.
+function placeLocal() {
   const ghost = enemies.mode === 'war' && enemies.playerSide === 'spectate';
   setGhost(ghost);
-  if (!ghost) {
-    player.respawn();
-    if (enemies.mode === 'pvp') player.position.copy(mp.spawnPoint(world.heightAt));
-    else if (enemies.mode === 'war') { // start with your side
+  player.regenScale = enemies.mode === 'pvp' ? DUEL_REGEN : 1;
+  if (ghost) return;
+  player.respawn(); // online, the 'respawn' event puts you at mp.spawnPoint
+  if (!mp.active) {
+    if (enemies.mode === 'war') { // start with your side
       const a = enemies.warAngle + (enemies.playerSide === 'red' ? 0 : Math.PI), A = enemies.arena;
       player.position.set(A.x + Math.sin(a) * 9, 0, A.z + Math.cos(a) * 9);
     } else player.position.set(0, 0, 0);
     player.position.y = world.heightAt(player.position.x, player.position.z);
   }
-  enemies.reset();
+}
+// Start over in the chosen mode (every mode change; a side change too when you're alone).
+function applyMode() {
+  placeLocal();
+  enemies.reset(); // off the host this only clears the field: the host's enemies are copies
   enemies.graceT = 2;
 }
 function updateSpectator(dt) {
@@ -267,20 +315,23 @@ function updateHud(dt) {
   if (!h && player.state === 'move' && player.bandageWanted) h = 'E — BANDAGE YOUR WOUNDS';
   if (hint.textContent !== h) hint.textContent = h;
   let t;
+  // online: the room, everyone's kills / deaths (coloured by side in a war) and the kill feed
+  const board = () => `ROOM ${mp.net.code}  ·  ` + mp.scoreboard().map((r) => `<span class="${r.you ? 'you' : ''}"${r.side && FACTIONS[r.side] ? ` style="color:${FACTIONS[r.side].css}"` : ''}>${r.name} ${r.kills}/${r.deaths}</span>`).join('  ·  ');
+  const feed = () => mp.feed.map((f) => `<div class="feed">${f.text}</div>`).join('');
   if (enemies.mode === 'war') {
-    const n = (f) => enemies.enemies.filter((e) => e.alive && e.faction === f).length;
+    const n = (f) => (mp.isClient ? mp.meta?.counts?.[f] ?? 0 : enemies.enemies.filter((e) => e.alive && e.faction === f).length);
     const side = (f) => `<span style="color:${FACTIONS[f].css}">${f.toUpperCase()} ${n(f)}</span>`
       + (enemies.armies[f] ? `<span class="army"> ${enemies.armies[f].label}</span>` : '');
     t = `${side('red')}  ·  ${side('blue')}  ·  FALLEN ${enemies.lost.red} / ${enemies.lost.blue}`;
-  } else if (enemies.mode === 'pvp') {
-    t = `ROOM ${mp.net.code}  ·  ` + mp.scoreboard().map((r) => `<span class="${r.you ? 'you' : ''}">${r.name} ${r.kills}/${r.deaths}</span>`).join('  ·  ')
-      + mp.feed.map((f) => `<div class="feed">${f.text}</div>`).join('');
+    if (mp.active) t += `<div class="feed">${board()}</div>` + feed();
+  } else if (mp.active) {
+    t = (enemies.mode === 'fight' ? `WAVE ${enemies.wave}  ·  ` : '') + board() + feed();
   } else t = `WAVE ${enemies.wave}  ·  KILLS ${enemies.kills}  ·  DEATHS ${deaths}`;
   if (tally.dataset.t !== t) { tally.dataset.t = t; tally.innerHTML = t; }
 
   // Faction war: fought to the end. Fall and you watch the rest; when one side is gone, it's over.
   if (enemies.mode === 'war') {
-    if (!player.ghost && player.state === 'dead' && player.stateTime > 4) { setGhost(true); player.root.visible = true; }
+    if (!player.ghost && player.state === 'dead' && player.stateTime > 4 && !player.canRespawn()) { setGhost(true); player.root.visible = true; }
     const R = enemies.result;
     banner.classList.toggle('on', !!R && enemies.time - R.t > 1.2);
     if (R) {
@@ -289,9 +340,9 @@ function updateHud(dt) {
         bannerBig.textContent = big;
         bannerBig.style.color = R.winner ? FACTIONS[R.winner].css : '';
         const yours = R.winner && enemies.playerSide === R.winner ? 'YOUR SIDE HOLDS THE FIELD · ' : R.winner && enemies.playerSide !== 'spectate' ? 'YOUR SIDE IS BROKEN · ' : '';
-        bannerSmall.textContent = `${yours}${R.left} LEFT STANDING · ENTER — NEW BATTLE`;
+        bannerSmall.textContent = `${yours}${R.left} LEFT STANDING · ${mp.isClient ? 'WAITING FOR THE HOST' : 'ENTER — NEW BATTLE'}`;
       }
-      if (input.wasPressed('Enter')) applyMode();
+      if (input.wasPressed('Enter') && !mp.isClient) { bannerBig.textContent = ''; hostRestart(); }
     }
   } else banner.classList.remove('on');
   hint.classList.toggle('on', !!h);
@@ -300,6 +351,7 @@ function updateHud(dt) {
 // ---------- feedback: sounds, hitstop, camera shake ----------
 let hitstop = 0, shake = 0;
 player.onEvent = (name, d = {}) => {
+  mp.playerEvent(name, d); // others hear your swings, rolls, the bow
   switch (name) {
     case 'footstep': audio?.footstep(d.intensity); break;
     case 'roll': audio?.roll(); break;
@@ -332,7 +384,7 @@ player.onEvent = (name, d = {}) => {
     case 'death': audio?.hurt(1); hurtFlash = 1; screenBlood.hit(0.6); deaths++; mp.onLocalDeath(); break;
     case 'respawn':
       enemies.graceT = 3; screenBlood.clear();
-      if (enemies.mode === 'pvp') player.position.copy(mp.spawnPoint(world.heightAt));
+      if (mp.active) player.position.copy(mp.spawnPoint(world.heightAt));
       break; // blood on the ground, on things and the bodies all stay
     case 'jump': audio?.footstep(0.6); break;
     case 'land': audio?.footstep(Math.min(1, 0.4 + d.speed * 0.1)); shake = Math.max(shake, Math.min(0.3, d.speed * 0.04)); break;
@@ -527,7 +579,7 @@ function frame() {
   camera.getWorldDirection(_fwd);
   audio?.setListener(camera.position, _fwd, _up.set(0, 1, 0).applyQuaternion(camera.quaternion));
   if (!player.ghost && (player.weapon === 'bow' || player.weapon === 'spear' || player.weapon === 'hammer')) updateAimPoint();
-  ctx.colliders = enemies ? world.colliders.concat(enemies.colliders) : world.colliders;
+  ctx.colliders = world.colliders.concat(enemies.colliders, mp.colliders([]));
   if (!player.ghost) player.update(dt, ctl, cam, world, ctx);
   const focus = player.ghost ? spec.pos : player.position;
   enemies?.update(dt, focus);

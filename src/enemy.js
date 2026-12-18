@@ -371,7 +371,7 @@ const PUNISH_RANGE = 14;                           // the nearest within this go
 const DOWN_GRACE = 1.0;                            // nobody swings at the player in his first second on the ground
 const THROWN_SOUNDS = new Set(['spearWall', 'spearGround', 'hammerWall', 'hammerGround']);
 
-class Enemy {
+export class Enemy {
   constructor(mgr, model, position, facing) {
     this.mgr = mgr;
     this.gore = mgr.gore;
@@ -1784,7 +1784,7 @@ class Enemy {
         }
       }
       const type = blunt ? 'blunt' : a.kind === 'poke' ? 'stab' : a.kind;
-      this.mgr.applyHit(hit, { type, dir, power: a.power, edge: this.edgeDir.clone() });
+      this.mgr.applyHit(hit, { type, dir, power: a.power, edge: this.edgeDir.clone(), attacker: this });
       if (foe.alive && (a.kind === 'slam' || (a.kind === 'hswing' && Math.random() < 0.6))) foe.kickedDown(_v1.set(dir.x, 0, dir.z).lengthSq() > 1e-6 ? _v1.clone() : back.clone().negate());
       return;
     }
@@ -3239,6 +3239,11 @@ export class EnemyManager {
     if (!p || p.ghost) return false;
     return this.mode !== 'war' || (this.playerSide !== 'spectate' && this.playerSide !== e.faction);
   }
+  // Someone else's fighter online (multiplayer.js RemotePlayer): fair game for this enemy?
+  remoteHostileTo(e, r) {
+    if (this.mode === 'pvp') return false;
+    return this.mode !== 'war' || (!!r.side && r.side !== 'spectate' && r.side !== e.faction);
+  }
   rallyPoint(e) {
     if (this.mode !== 'war') return this.spawnPoint;
     const a = this.warAngle + (e.faction === 'red' ? 0 : Math.PI);
@@ -3255,7 +3260,7 @@ export class EnemyManager {
     this.lastShot = {};
     this.groups = []; this.armies = {}; this.result = null; this.battleT = 0;
     // the blood stays (only a page reload clears the field)
-    if (this.mode === 'pvp') return; // online duel: just the players
+    if (this.mode === 'pvp' || this.puppet) return; // online duel: just the players; off the host: its enemies are copies
     if (this.mode === 'war') { this.spawnFactionWave('red', true); this.spawnFactionWave('blue', true); }
     else this.spawnWave();
     this._spawnQueued(0);
@@ -3332,7 +3337,8 @@ export class EnemyManager {
     if (this.result || this.waveQueue.length) return;
     const pl = this.player;
     const standing = (f) => this._enemies.filter((e) => e.alive && e.faction === f).length
-      + (pl && !pl.ghost && pl.state !== 'dead' && this.playerSide === f ? 1 : 0);
+      + (pl && !pl.ghost && pl.state !== 'dead' && this.playerSide === f ? 1 : 0)
+      + (this.extraFoes ?? []).filter((r) => r.alive && r.side === f).length;
     const r = standing('red'), b = standing('blue');
     if (r && b) return;
     if (!this._enemies.length && !(pl && !pl.ghost)) return; // nothing spawned yet
@@ -3411,7 +3417,7 @@ export class EnemyManager {
 
   // Next wave: once only a couple are left standing (none, for a party of 1-2), the next starts arriving.
   _updateWaves(dt) {
-    if (this.wavesOff || !this.template || this.mode === 'pvp') return;
+    if (this.wavesOff || !this.template || this.mode === 'pvp' || this.puppet) return;
     this._spawnQueued(dt);
     if (this.mode === 'war') { this._checkWar(); return; } // fought to the end: no more waves
     if (this.waveQueue.length) return;
@@ -3874,6 +3880,7 @@ export class EnemyManager {
       };
       if (this.mode === 'war') for (const o of alive) if (o.faction !== e.faction && !o.spawnIn) consider(o);
       if (plOk && this.playerHostileTo(e)) consider(pl);
+      if (this.extraFoes) for (const r of this.extraFoes) if (r.alive && this.remoteHostileTo(e, r)) consider(r); // other people online
       if (best !== e.foe) { e.ai.pending = null; e.ai.seenMove = null; e.archer.spotT = 0; }
       e.foe = best;
       if (best && !e.ai.archerPref) load.set(best, (load.get(best) ?? 0) + 1);
@@ -4076,9 +4083,13 @@ export class EnemyManager {
       const h = capsulesSegmentHit(a, b, e.caps, pad, e.bounds);
       if (h && (!best || h.score < best.score)) { best = h; bestE = e; }
     }
-    // other people's fighters (online PvP, multiplayer.js)
+    // online (multiplayer.js): other people's fighters and, off the host, copies of the host's enemies.
+    // localAttack: the player's own weapons (no exclude, or a thrown spear's hit set with no side) — allies on
+    // a no-friendly-fire server are passed through.
+    const localAttack = !exclude || (exclude instanceof Set && !exclude.faction);
     if (this.extraTargets) for (const e of this.extraTargets) {
-      if (!e.alive || e.invulnerable || !e.caps?.length || (exclude && (exclude === e || exclude.has?.(e)))) continue;
+      if (!e.alive || e.invulnerable || !e.caps?.length || (exclude && (exclude === e || exclude.has?.(e) || (exclude.faction && exclude.faction === e.faction)))) continue;
+      if (localAttack && e.shielded) continue;
       const h = capsulesSegmentHit(a, b, e.caps, pad, e.bounds);
       if (h && (!best || h.score < best.score)) { best = h; bestE = e; }
     }

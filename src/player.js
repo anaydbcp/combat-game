@@ -2430,8 +2430,8 @@ export class Player {
     this.emit('groundPound', { point: head.clone() });
     if (!enemies) return;
     const m = this.melee;
-    for (const e of [...enemies.enemies]) {
-      if (e.gibbed || e.fading || e.disposed || m?.hit.has(e)) continue;
+    for (const e of [...enemies.enemies, ...(enemies.extraTargets ?? [])]) {
+      if (e.gibbed || e.fading || e.disposed || e.shielded || m?.hit.has(e)) continue;
       const d = Math.hypot(e.position.x - at.x, e.position.z - at.z);
       if (d > DIVE_RADIUS) continue;
       const out = new THREE.Vector3(e.position.x - at.x, 0, e.position.z - at.z);

@@ -436,3 +436,24 @@ Order = most fun first (user's call: new weapons, bandaging, enemy behaviour fir
   dragged down at ≥6 m/s), hits whoever the head passes through on the way down, then on landing `hammerImpact()`:
   within DIVE_RADIUS (2.3 m) of a point 1.1 m in front, anyone lying down / ragdolled / dead EXPLODES (Enemy.explode),
   anyone standing takes a blunt hit (power 0.55–1 by distance) and is launched off their feet. C rolls out of the tail.
+
+### Online co-op + faction war, host-decided rules (2026-12-18, user request)
+- The HOST runs the AI exactly as in single player; clients' EnemyManager is `puppet` (reset/waves spawn nothing).
+  The host sends every enemy's pose at 12 Hz as one binary packet (`es`: all live ids, then posed records — settled
+  corpses only every ~1 s; Int16 bone quats, positions for Root/Body/Hips only — no other bone translates) + thrown
+  spears/hammers (`lw`). Clients show `EnemyPuppet`s (faction-coloured `_makeModel`, own PlayerBody for wounds).
+  Player poses use the same binary record (62 bones).
+- Client hits on a puppet → `ehit` to host → host re-finds the hit on the real Enemy capsules near the point and
+  `applyHit`s it (attacker = that client's RemotePlayer); `ekill` credits the client. `eblock` gives the host enemy
+  its riposte when the client saw the guard; `elaunch` / `egib` for hammer launches and the jump slam.
+- Host enemies fight remote players via `extraFoes` + `remoteHostileTo` (co-op: always; war: opposite side) through
+  the enemy-vs-enemy code path; RemotePlayer duck-types tryBlock / receiveHit / recoil / kickedDown / launch / attack
+  (the remote's current swing is synced as `ma` so the AI can read and block it). `_checkWar` counts remote players.
+- Every wound on a host enemy is broadcast (`ew`); positional sounds are forwarded in batches (`snd`, with per-sound
+  "don't send back to" ids so no one hears their own twice); player move sounds as `pe`.
+- Rules (host menu, sent in `meta` every 0.5 s): mode CO-OP / FACTION WAR / DUEL, enemy counts / army sizes,
+  FRIENDLY FIRE (allies' blows pass through when off: `shielded` + `localAttack` in segmentHit), RESPAWNS (war
+  defaults to off), PLAYER HITS toughness NORMAL / TOUGH (x0.45) / VERY TOUGH (x0.22) — applies to player-on-player
+  hits only, enemies always hit for real. Hosting keeps your current game; clients' mode controls are locked;
+  everyone picks their own side in a war (an online side change only re-places you).
+- Limits: clients can't impale / skewer / nail AI (stabs just wound); host-side impaling shows via pose sync.

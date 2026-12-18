@@ -218,7 +218,7 @@ export class LooseHammer {
     const lying = !!e.down || !e.alive;
     // No gibbing (user): a crushing blow instead — THROWN_FORCE x the trauma of a swing (caved skulls, folded
     // chests, snapped limbs), a bludgeon wound, a ring of spatter, and the body is knocked clean off its feet.
-    const res = S.enemies.applyHit(hit, { type: 'blunt', dir: this.vel.clone().normalize(), power: 1, force: THROWN_FORCE });
+    const res = S.enemies.applyHit(hit, { type: 'blunt', dir: this.vel.clone().normalize(), power: 1, force: THROWN_FORCE, attacker: this.owner });
     if (!e.gibbed) {
       const v = lying
         ? flat.clone().multiplyScalar(rand(2.5, 3.5)).setY(rand(1.6, 2.3))   // on the floor: bounced along it

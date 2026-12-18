@@ -390,7 +390,7 @@ export class LooseSpear {
     if (canSkewer) {
       // through them and out the back: they're on the shaft now
       e.impale({ bone: h.bone, entry: h.point.clone(), dir: dir.clone() });
-      const res = enemies.applyHit(h, { type: 'stab', dir, power });
+      const res = enemies.applyHit(h, { type: 'stab', dir, power, attacker: this.owner });
       for (const v of this.victims) v.along = Math.min(SPEAR_TIP - 0.1, v.along + BODY_GAP);
       const off = e.position.clone().sub(h.point).setY(0);
       this.victims.push({ enemy: e, im: e.impaled, along: BODY_DEPTH, off });
@@ -405,7 +405,7 @@ export class LooseSpear {
       return;
     }
     // a limb, or someone it can't carry: it tears through / glances and shoves them hard
-    const res = enemies.applyHit(h, { type: 'stab', dir, power: power * 0.85 });
+    const res = enemies.applyHit(h, { type: 'stab', dir, power: power * 0.85, attacker: this.owner, thrown: true });
     if (!e.impaled) e.vel?.addScaledVector(dir.clone().setY(0).normalize(), 3.5);
     this.vel.multiplyScalar(0.6);
     this.sys.emit('spearGraze', { point: h.point.clone(), part: h.part, ...res });
