@@ -9,7 +9,6 @@ import { EnemyManager, MAX_PARTY, PARTY_SIZES, FACTIONS } from './enemy.js';
 import { ScreenBlood } from './screen-blood.js';
 import { Sparks } from './sparks.js';
 import { Multiplayer, TOUGHNESS, DUEL_REGEN } from './multiplayer.js';
-import { HAS_RELAY } from './net.js';
 
 const BASE = import.meta.env.BASE_URL;
 // The public build (GitHub Pages) is join-only: a black screen and a code box. No solo play, no hosting: someone
@@ -209,7 +208,7 @@ function renderParty() {
   netNote.textContent = st === 'connecting' ? (mp.net.isHost ? 'opening a room…' : `joining ${mp.net.code}…`)
     : st === 'error' ? `couldn't connect: ${mp.net.error}`
     : st === 'online' ? `ROOM ${mp.net.code} · ${mp.playerCount === 1 ? 'just you so far: send the invite link' : `${mp.playerCount} fighters`}`
-      + (host && !HAS_RELAY ? ' · no relay set up: friends on some networks can\'t get in' : '')
+      + (host && !mp.net.relay ? ' · no relay set up: friends on some networks can\'t get in' : '')
       + (client ? ` · the host runs the game: ${{ fight: 'CO-OP VS AI', war: 'FACTION WAR', pvp: 'DUEL' }[enemies.mode]} · ${ruleText}` : '')
     : 'HOST your current game (anyone can join it), or JOIN with a code';
   // only the host (or you, alone) sets the game up; everyone picks their own side in a war
