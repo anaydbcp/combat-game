@@ -1,0 +1,548 @@
+import * as THREE from 'three';
+import { Input } from './input.js';
+import { createWorld } from './world.js';
+import { Player, MAX_BLOOD } from './player.js';
+import { ThirdPersonCamera } from './camera.js';
+import { ArrowSystem, loadWeaponModels } from './weapons.js';
+import { createAudio } from './audio.js';
+import { EnemyManager, MAX_PARTY, PARTY_SIZES, FACTIONS } from './enemy.js';
+import { ScreenBlood } from './screen-blood.js';
+import { Sparks } from './sparks.js';
+import { Multiplayer, PVP } from './multiplayer.js';
+
+const BASE = import.meta.env.BASE_URL;
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.9;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.05, 6000);
+const input = new Input(renderer.domElement);
+const world = createWorld(scene, renderer);
+const player = new Player(scene);
+const cam = new ThirdPersonCamera(camera);
+const arrows = new ArrowSystem(scene, world);
+const sparks = new Sparks(scene);
+
+await loadWeaponModels();
+const audio = createAudio();
+const enemies = new EnemyManager(scene, world, audio);
+const PARTY_KEY = 'combat.partySize';
+enemies.partySize = Math.min(MAX_PARTY, Math.max(1, parseInt(localStorage.getItem(PARTY_KEY), 10) || 1));
+enemies.player = player;
+// saved menu choices: normal fight, or a faction war (join a side or watch)
+const saved = (k, d) => localStorage.getItem('combat.' + k) ?? d;
+enemies.mode = saved('mode', 'fight') === 'war' ? 'war' : 'fight';
+enemies.playerSide = ['red', 'blue', 'spectate'].includes(saved('side', 'spectate')) ? saved('side', 'spectate') : 'spectate';
+for (const f of ['red', 'blue']) enemies.factionSize[f] = THREE.MathUtils.clamp(parseInt(saved(f, '6'), 10) || 6, 1, MAX_PARTY);
+await enemies.init();
+arrows.enemies = enemies;
+arrows.player = player;
+arrows.audio = audio;
+arrows.listener = camera.position;
+enemies.arrows = arrows;
+const mp = new Multiplayer({ scene, player, enemies, arrows, audio });
+
+// ---------- HUD ----------
+const overlay = document.getElementById('overlay');
+const crosshair = document.getElementById('crosshair');
+const screenBlood = new ScreenBlood(renderer.domElement);
+const vignette = document.getElementById('vignette');
+const hint = document.getElementById('hint');
+const tally = document.getElementById('tally');
+const banner = document.getElementById('banner'), bannerBig = banner.querySelector('.big'), bannerSmall = banner.querySelector('.small');
+player.canRespawn = () => enemies.mode !== 'war'; // a faction war is fought to the end
+let deaths = 0;
+const slots = { sword: document.getElementById('slot-1'), bow: document.getElementById('slot-2'), spear: document.getElementById('slot-3'), hammer: document.getElementById('slot-4') };
+overlay.addEventListener('click', (e) => { if (!e.target.closest('[data-ui]')) input.lock(); });
+
+// Escape menu: the mode (fight them / faction war), how many, and (in a war) whose side you're on — or watch.
+const partyEl = document.getElementById('party');
+partyEl.innerHTML = `
+  <div class="row"><div class="plabel">ONLINE</div>
+    <div class="opts" id="netOpts">
+      <button id="netHost">HOST A DUEL</button><input id="netCode" maxlength="5" placeholder="CODE" spellcheck="false"><button id="netJoin">JOIN</button>
+      <button id="netCopy">COPY INVITE LINK</button><button id="netLeave">LEAVE</button>
+    </div></div>
+  <div class="row" id="nameRow"><div class="plabel">NAME</div><input id="nameIn" maxlength="16" spellcheck="false"></div>
+  <div class="pnote" id="netNote"></div>
+  <div class="row" id="modeRow"><div class="plabel">MODE</div>
+    <div class="opts" id="modeOpts"><button data-mode="fight">FIGHT THEM</button><button data-mode="war">FACTION WAR</button></div></div>
+  <div class="row" id="fightOpts"><div class="plabel">ENEMIES</div><div class="opts" id="partyOpts"></div></div>
+  <div id="warOpts">
+    <div class="row"><div class="plabel" style="color:${FACTIONS.red.css}">RED</div><div class="opts" id="redOpts"></div></div>
+    <div class="row"><div class="plabel" style="color:${FACTIONS.blue.css}">BLUE</div><div class="opts" id="blueOpts"></div></div>
+    <div class="row"><div class="plabel">YOU</div>
+      <div class="opts" id="sideOpts"><button data-side="spectate">SPECTATE</button><button data-side="red">JOIN RED</button><button data-side="blue">JOIN BLUE</button></div></div>
+  </div>
+  <div class="pnote"></div>`;
+const partyNote = partyEl.querySelector('.pnote:not(#netNote)');
+const netNote = partyEl.querySelector('#netNote');
+// online duels (multiplayer.js): host a room or join one by its code / an invite link
+const netEl = Object.fromEntries(['netHost', 'netCode', 'netJoin', 'netCopy', 'netLeave', 'nameIn'].map((id) => [id, partyEl.querySelector('#' + id)]));
+netEl.nameIn.value = mp.name;
+netEl.nameIn.addEventListener('change', () => { mp.setName(netEl.nameIn.value); netEl.nameIn.value = mp.name; });
+netEl.netHost.addEventListener('click', (e) => { e.stopPropagation(); mp.setName(netEl.nameIn.value); mp.host(); renderParty(); });
+const joinTyped = () => { const c = netEl.netCode.value.trim(); if (c.length >= 4) { mp.setName(netEl.nameIn.value); mp.join(c); renderParty(); } };
+netEl.netJoin.addEventListener('click', (e) => { e.stopPropagation(); joinTyped(); });
+netEl.netCode.addEventListener('keydown', (e) => { if (e.key === 'Enter') joinTyped(); });
+netEl.netLeave.addEventListener('click', (e) => { e.stopPropagation(); mp.leave(); });
+netEl.netCopy.addEventListener('click', (e) => {
+  e.stopPropagation();
+  navigator.clipboard?.writeText(mp.shareLink()).then(() => { netEl.netCopy.textContent = 'COPIED'; setTimeout(() => { netEl.netCopy.textContent = 'COPY INVITE LINK'; }, 1500); });
+});
+// in a room it's a duel: no AI, everyone much tougher. Leaving puts the saved mode back.
+let pvpOn = false;
+function syncPvp() {
+  const on = mp.active;
+  if (on !== pvpOn) {
+    pvpOn = on;
+    player.damageScale = on ? PVP.damage : 1;
+    player.bleedScale = on ? PVP.bleed : 1;
+    player.regenScale = on ? PVP.regen : 1;
+    enemies.mode = on ? 'pvp' : saved('mode', 'fight') === 'war' ? 'war' : 'fight';
+    applyMode();
+  }
+  renderParty();
+}
+mp.onChange = syncPvp;
+const chips = (el, value, onPick) => {
+  for (const n of PARTY_SIZES) {
+    const b = document.createElement('button');
+    b.textContent = n; b.dataset.n = n;
+    b.addEventListener('click', (e) => { e.stopPropagation(); onPick(n); renderParty(); });
+    el.appendChild(b);
+  }
+};
+chips(partyEl.querySelector('#partyOpts'), () => enemies.partySize, (n) => { enemies.setPartySize(n); localStorage.setItem(PARTY_KEY, String(enemies.partySize)); });
+for (const f of ['red', 'blue']) chips(partyEl.querySelector(`#${f}Opts`), null, (n) => { enemies.setFactionSize(f, n); localStorage.setItem('combat.' + f, String(n)); });
+partyEl.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (enemies.mode === b.dataset.mode) return;
+  enemies.mode = b.dataset.mode; localStorage.setItem('combat.mode', enemies.mode);
+  applyMode(); renderParty();
+}));
+partyEl.querySelectorAll('[data-side]').forEach((b) => b.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (enemies.playerSide === b.dataset.side) return;
+  enemies.playerSide = b.dataset.side; localStorage.setItem('combat.side', enemies.playerSide);
+  applyMode(); renderParty();
+}));
+function renderParty() {
+  const war = enemies.mode === 'war', pvp = enemies.mode === 'pvp';
+  const st = mp.net.status, inRoom = st === 'online' || st === 'connecting';
+  const show = (el, on) => { el.style.display = on ? '' : 'none'; };
+  show(netEl.netHost, !inRoom); show(netEl.netCode, !inRoom); show(netEl.netJoin, !inRoom);
+  show(netEl.netCopy, st === 'online'); show(netEl.netLeave, inRoom);
+  netEl.netLeave.textContent = st === 'connecting' ? 'CANCEL' : 'LEAVE';
+  netNote.textContent = st === 'connecting' ? (mp.net.isHost ? 'opening a room…' : `joining ${mp.net.code}…`)
+    : st === 'error' ? `couldn't connect: ${mp.net.error}`
+    : st === 'online' ? `ROOM ${mp.net.code} · ${mp.playerCount === 1 ? 'just you so far: send the invite link' : `${mp.playerCount} fighters`} · no AI · everyone is much tougher, fights run long`
+    : 'host a duel, then send the invite link (or the code) to friends';
+  // in a room (or getting into one) the solo options go away
+  const solo = !pvp && st !== 'connecting';
+  for (const id of ['#modeRow', '#fightOpts', '#warOpts', '.pnote:not(#netNote)']) show(partyEl.querySelector(id), solo);
+  if (!solo) { overlay.querySelector('.go').textContent = 'CLICK TO PLAY'; return; }
+  partyEl.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === enemies.mode));
+  partyEl.querySelectorAll('[data-side]').forEach((b) => b.classList.toggle('on', b.dataset.side === enemies.playerSide));
+  partyEl.querySelector('#fightOpts').style.display = war ? 'none' : '';
+  partyEl.querySelector('#warOpts').style.display = war ? '' : 'none';
+  for (const b of partyEl.querySelectorAll('#partyOpts button')) b.classList.toggle('on', +b.dataset.n === enemies.partySize);
+  for (const f of ['red', 'blue']) for (const b of partyEl.querySelectorAll(`#${f}Opts button`)) b.classList.toggle('on', +b.dataset.n === enemies.factionSize[f]);
+  const alive = enemies.aliveCount;
+  partyNote.textContent = war
+    ? (player.ghost ? 'spectating: WASD fly · mouse look · Space up · C down · Shift faster · fought to the end, no respawns' : 'your side won\'t attack you (your blade still hurts them) · no respawns: fall and you watch')
+    : alive > enemies.partySize ? `${alive} still standing · ${enemies.partySize} from the next wave`
+    : enemies.partySize >= 4 ? 'a war party: a few fight you at once, the rest wait their turn' : '';
+  overlay.querySelector('.go').textContent = player.ghost ? 'CLICK TO WATCH' : 'CLICK TO PLAY';
+}
+
+// Spectating: the player is taken off the field and the camera flies free.
+const spec = { pos: new THREE.Vector3(), yaw: 0, pitch: -0.4 };
+function setGhost(on) {
+  player.ghost = on;
+  player.root.visible = !on;
+  for (const w of [player.sword, player.bow?.group, player.spear, player.hammer]) if (w) w.visible = !on && w.visible;
+  document.body.classList.toggle('spectating', on);
+  if (on) {
+    screenBlood.clear();
+    const A = enemies.arena;
+    spec.pos.set(A.x, world.heightAt(A.x, A.z + 18) + 9, A.z + 18);
+    spec.yaw = Math.PI; spec.pitch = -0.42;
+  }
+}
+// Start over in the chosen mode (every mode / side change).
+function applyMode() {
+  const ghost = enemies.mode === 'war' && enemies.playerSide === 'spectate';
+  setGhost(ghost);
+  if (!ghost) {
+    player.respawn();
+    if (enemies.mode === 'pvp') player.position.copy(mp.spawnPoint(world.heightAt));
+    else if (enemies.mode === 'war') { // start with your side
+      const a = enemies.warAngle + (enemies.playerSide === 'red' ? 0 : Math.PI), A = enemies.arena;
+      player.position.set(A.x + Math.sin(a) * 9, 0, A.z + Math.cos(a) * 9);
+    } else player.position.set(0, 0, 0);
+    player.position.y = world.heightAt(player.position.x, player.position.z);
+  }
+  enemies.reset();
+  enemies.graceT = 2;
+}
+function updateSpectator(dt) {
+  spec.yaw -= input.mouseDX * cam.sensitivity;
+  spec.pitch = THREE.MathUtils.clamp(spec.pitch - input.mouseDY * cam.sensitivity, -1.45, 1.2);
+  const cp = Math.cos(spec.pitch);
+  const f = new THREE.Vector3(Math.sin(spec.yaw) * cp, Math.sin(spec.pitch), Math.cos(spec.yaw) * cp);
+  const r = new THREE.Vector3(-Math.cos(spec.yaw), 0, Math.sin(spec.yaw));
+  const v = new THREE.Vector3();
+  if (input.down('KeyW')) v.add(f);
+  if (input.down('KeyS')) v.sub(f);
+  if (input.down('KeyD')) v.add(r);
+  if (input.down('KeyA')) v.sub(r);
+  if (input.down('Space')) v.y += 1;
+  if (input.down('KeyC') || input.down('ControlLeft')) v.y -= 1;
+  if (v.lengthSq() > 0) spec.pos.addScaledVector(v.normalize(), (input.down('ShiftLeft') || input.down('ShiftRight') ? 24 : 8) * dt);
+  spec.pos.y = Math.max(spec.pos.y, world.heightAt(spec.pos.x, spec.pos.z) + 0.6);
+  camera.position.copy(spec.pos);
+  camera.lookAt(spec.pos.clone().add(f));
+}
+renderParty();
+input.onLockChange = (locked) => {
+  overlay.classList.toggle('hidden', locked);
+  if (!locked) renderParty();
+  if (locked) { audio?.unlock(); audio?.startAmbience(); }
+};
+input.onLockError = () => { overlay.querySelector('.go').textContent = 'CLICK AGAIN TO CAPTURE THE MOUSE'; };
+player.onWeaponChange = (w) => {
+  for (const [k, el] of Object.entries(slots)) el.classList.toggle('active', w === k);
+};
+
+let hurtFlash = 0;
+function updateHud(dt) {
+  if (player.ghost) {
+    hint.classList.remove('on');
+  }
+  // no health bar: blood on the screen, a red flash on hits, colour draining as you bleed out
+  const frac = Math.max(0, player.blood) / MAX_BLOOD;
+  if (player.ghost) screenBlood.update(dt, 1, false, false); // watching: none of your own blood on the screen
+  else screenBlood.update(dt, frac, player.state === 'dead', !!player.impaledBy);
+  hurtFlash = Math.max(0, hurtFlash - dt * 2.5);
+  const low = THREE.MathUtils.clamp((0.45 - frac) / 0.45, 0, 1);
+  vignette.style.opacity = Math.min(1, hurtFlash).toFixed(3);
+  audio?.setLowBlood(low);
+
+  // Crosshair: dot always on; ticks only with the bow, spreading while drawing and closing at full draw.
+  const bow = player.weapon === 'bow';
+  const spearAim = (player.weapon === 'spear' && !player.spearOut) || (player.weapon === 'hammer' && !player.hammerOut);
+  const throwing = player.state === 'spearThrow' || player.state === 'hammerThrow';
+  const spread = player.aiming ? THREE.MathUtils.lerp(16, 3, player.draw) : player.throwAiming ? 3 : throwing ? 5 : 9;
+  crosshair.style.setProperty('--spread', `${spread.toFixed(1)}px`);
+  crosshair.style.setProperty('--op', bow ? (player.aiming ? '0.95' : '0.45') : spearAim ? (throwing ? '0.9' : '0.3') : '0');
+  crosshair.classList.toggle('full', player.aiming && player.draw >= 1);
+
+  let h = '';
+  if (player.impaledBy && player.state !== 'dead' && player.state !== 'skewered' && player.state !== 'bandage') h = 'R — PULL THE BLADE OUT · E — SEE TO IT';
+  else if (player.state === 'skewered') h = player.skewer?.pinned ? 'NAILED TO THE WALL' : '';
+  else if (player.state === 'down') h = player.down?.phase === 'fall' && player.stateTime > 1 ? 'MOVE TO GET UP' : '';
+  else if (player.state === 'impaled') {
+    const L = player.lodged;
+    if (player.drive) h = '';
+    else if (L?.wall) h = 'LMB — PULL IT OUT · RMB — LET GO';
+    else h = 'LMB — PULL OUT · RMB — KICK THEM OFF';
+  }
+  else if (player.state === 'spearStuck') h = 'LMB — PULL IT OUT · RMB — LET GO';
+  else if (player.state === 'bandage') h = player.bandage?.phase === 'rise' ? '' : 'MOVE TO STOP';
+  else if (player.retrievable) h = 'LMB — TAKE YOUR SWORD';
+  else if (player.spearRetrievable) h = 'LMB — TAKE YOUR SPEAR';
+  else if (player.hammerRetrievable) h = 'LMB — PICK UP YOUR HAMMER';
+  else if (player.weapon === 'sword' && player.swordAway) h = player.lodged?.wall && !player.lodged.enemy ? 'YOUR SWORD IS STUCK IN THE WALL' : player.lodged ? 'YOUR SWORD IS STUCK IN THEM' : 'YOUR SWORD IS ON THE GROUND';
+  else if (player.weapon === 'spear' && player.spearAway) h = player.spearAwayText ?? '';
+  else if (player.weapon === 'hammer' && player.hammerOut) h = player.hammerAwayText ?? '';
+  if (!h && player.state === 'move' && player.bandageWanted) h = 'E — BANDAGE YOUR WOUNDS';
+  if (hint.textContent !== h) hint.textContent = h;
+  let t;
+  if (enemies.mode === 'war') {
+    const n = (f) => enemies.enemies.filter((e) => e.alive && e.faction === f).length;
+    const side = (f) => `<span style="color:${FACTIONS[f].css}">${f.toUpperCase()} ${n(f)}</span>`
+      + (enemies.armies[f] ? `<span class="army"> ${enemies.armies[f].label}</span>` : '');
+    t = `${side('red')}  ·  ${side('blue')}  ·  FALLEN ${enemies.lost.red} / ${enemies.lost.blue}`;
+  } else if (enemies.mode === 'pvp') {
+    t = `ROOM ${mp.net.code}  ·  ` + mp.scoreboard().map((r) => `<span class="${r.you ? 'you' : ''}">${r.name} ${r.kills}/${r.deaths}</span>`).join('  ·  ')
+      + mp.feed.map((f) => `<div class="feed">${f.text}</div>`).join('');
+  } else t = `WAVE ${enemies.wave}  ·  KILLS ${enemies.kills}  ·  DEATHS ${deaths}`;
+  if (tally.dataset.t !== t) { tally.dataset.t = t; tally.innerHTML = t; }
+
+  // Faction war: fought to the end. Fall and you watch the rest; when one side is gone, it's over.
+  if (enemies.mode === 'war') {
+    if (!player.ghost && player.state === 'dead' && player.stateTime > 4) { setGhost(true); player.root.visible = true; }
+    const R = enemies.result;
+    banner.classList.toggle('on', !!R && enemies.time - R.t > 1.2);
+    if (R) {
+      const big = R.winner ? `${R.winner.toUpperCase()} WINS` : 'NO ONE LEFT STANDING';
+      if (bannerBig.textContent !== big) {
+        bannerBig.textContent = big;
+        bannerBig.style.color = R.winner ? FACTIONS[R.winner].css : '';
+        const yours = R.winner && enemies.playerSide === R.winner ? 'YOUR SIDE HOLDS THE FIELD · ' : R.winner && enemies.playerSide !== 'spectate' ? 'YOUR SIDE IS BROKEN · ' : '';
+        bannerSmall.textContent = `${yours}${R.left} LEFT STANDING · ENTER — NEW BATTLE`;
+      }
+      if (input.wasPressed('Enter')) applyMode();
+    }
+  } else banner.classList.remove('on');
+  hint.classList.toggle('on', !!h);
+}
+
+// ---------- feedback: sounds, hitstop, camera shake ----------
+let hitstop = 0, shake = 0;
+player.onEvent = (name, d = {}) => {
+  switch (name) {
+    case 'footstep': audio?.footstep(d.intensity); break;
+    case 'roll': audio?.roll(); break;
+    case 'swing': audio?.swordSwing(d.power); break;
+    case 'stabCharge': audio?.stabCharge(); break;
+    case 'stabThrust': audio?.stabThrust(d.power); break;
+    case 'dummyHit': audio?.swordHit('straw', d.power); hitstop = Math.max(hitstop, 0.04); shake = Math.max(shake, 0.15); break;
+    case 'fleshHit': // the enemy module plays the gore sounds itself
+      if (d.severity <= 0.12) break; // corpse
+      hitstop = Math.max(hitstop, 0.05 + 0.07 * (d.severity ?? 0.5));
+      shake = Math.max(shake, 0.25 + 0.5 * (d.severity ?? 0.5));
+      break;
+    case 'blocked':
+      {
+        const a = d.point && audio?.at ? audio.at(d.point) : audio;
+        if (d.perfect) a?.perfectClang(1); else a?.blockClang(1);
+      }
+      if (d.point) sparks.burst(d.point, d.perfect ? 1 : 0.15);
+      hitstop = 0.06; shake = d.perfect ? 0.5 : 0.4;
+      break;
+    case 'hurt':
+      audio?.hurt(d.amount);
+      if (d.type === 'slash') audio?.fleshSlash?.(0.7); else audio?.fleshStab?.(0.7);
+      hurtFlash = Math.min(1, 0.45 + d.amount * 2); shake = Math.max(shake, 0.6);
+      hitstop = Math.max(hitstop, 0.05 + d.amount * 0.2);
+      screenBlood.hit(d.amount);
+      break;
+    case 'skewered': hitstop = Math.max(hitstop, 0.18); shake = Math.max(shake, 0.9); audio?.boneHit?.(0.6); screenBlood.hit(0.5); break;
+    case 'ripFree': hitstop = Math.max(hitstop, 0.08); shake = Math.max(shake, 0.7); audio?.hurt(0.3); screenBlood.hit(0.35); break;
+    case 'death': audio?.hurt(1); hurtFlash = 1; screenBlood.hit(0.6); deaths++; mp.onLocalDeath(); break;
+    case 'respawn':
+      enemies.graceT = 3; screenBlood.clear();
+      if (enemies.mode === 'pvp') player.position.copy(mp.spawnPoint(world.heightAt));
+      break; // blood on the ground, on things and the bodies all stay
+    case 'jump': audio?.footstep(0.6); break;
+    case 'land': audio?.footstep(Math.min(1, 0.4 + d.speed * 0.1)); shake = Math.max(shake, Math.min(0.3, d.speed * 0.04)); break;
+    case 'swap': audio?.weaponSwap(d.weapon); break;
+    case 'impale': hitstop = Math.max(hitstop, 0.16); shake = Math.max(shake, 0.8); break; // the enemy plays the gore
+    case 'pullStart': audio?.stabCharge(); break;
+    case 'pullOut': hitstop = Math.max(hitstop, 0.07); shake = Math.max(shake, 0.55); audio?.fleshStab?.(0.5); break;
+    case 'letGo': break;
+    case 'wallStick': // the point bites into the wood / stone and stops dead
+      audio?.at(d.point).swordHit(d.surface, 1);
+      if (d.surface === 'stone') sparks.burst(d.point, 0.35);
+      hitstop = Math.max(hitstop, 0.1); shake = Math.max(shake, 0.55);
+      break;
+    case 'tug': audio?.at(d.point).swordHit(d.surface, 0.3 + 0.1 * d.n); shake = Math.max(shake, 0.2); break;
+    case 'wallFree':
+      audio?.at(d.point).swordHit(d.surface, 0.5);
+      if (d.surface === 'stone') sparks.burst(d.point, 0.15);
+      shake = Math.max(shake, 0.35);
+      break;
+    case 'driveStart': audio?.stabThrust(0.9); break;
+    case 'pinned':
+      audio?.at(d.point).swordHit(d.surface, 1);
+      if (d.surface === 'stone') sparks.burst(d.point, 0.4);
+      hitstop = Math.max(hitstop, 0.18); shake = Math.max(shake, 0.9);
+      break;
+    case 'kicked': // booted off an enemy's blade
+      audio?.kickImpact?.(1); audio?.hurt(0.5);
+      hitstop = Math.max(hitstop, 0.08); shake = Math.max(shake, 0.8); hurtFlash = Math.max(hurtFlash, 0.5); screenBlood.hit(0.35);
+      break;
+    case 'downLand': audio?.bodyFall?.(); shake = Math.max(shake, 0.45); break;
+    case 'nailed':
+      audio?.at(d.point).swordHit(d.surface, 1); audio?.boneHit?.(0.7); audio?.hurt(0.8);
+      if (d.surface === 'stone') sparks.burst(d.point, 0.4);
+      hitstop = Math.max(hitstop, 0.2); shake = Math.max(shake, 1); hurtFlash = 1; screenBlood.hit(0.6);
+      break;
+    case 'wrenched':
+      audio?.at(d.point).swordHit(d.surface, 0.4); audio?.hurt(0.45);
+      shake = Math.max(shake, 0.5); hurtFlash = Math.max(hurtFlash, 0.5); screenBlood.hit(0.3);
+      break;
+    case 'kickHit': hitstop = Math.max(hitstop, 0.08); shake = Math.max(shake, 0.6); break; // the enemy plays the impact
+    // an enemy's sword left in you, worked out three pulls at a time
+    case 'bladeLodged': screenBlood.hit(0.3); shake = Math.max(shake, 0.5); break;
+    case 'bladePull':
+      screenBlood.flare(d.n);
+      audio?.fleshStab?.(0.5 + 0.15 * d.n); audio?.hurt(0.25 + d.amount * 2); audio?.bloodSpurt?.(0.4 + 0.2 * d.n);
+      hurtFlash = Math.max(hurtFlash, 0.5 + 0.15 * d.n); shake = Math.max(shake, 0.45 + 0.2 * d.n);
+      hitstop = Math.max(hitstop, 0.04 + 0.03 * d.n);
+      break;
+    case 'bladeOut':
+      screenBlood.release();
+      audio?.fleshSlash?.(0.9); audio?.bloodSpurt?.(1); audio?.hurt(0.45);
+      hurtFlash = Math.max(hurtFlash, 0.85); shake = Math.max(shake, 0.95); hitstop = Math.max(hitstop, 0.12);
+      break;
+    case 'swordLand': audio?.at(d.point).swordHit('stone', 0.3); break;
+    // two swords
+    case 'dualLift': hitstop = Math.max(hitstop, 0.2); shake = Math.max(shake, 1); audio?.boneHit?.(0.8); break;
+    case 'heave': audio?.stabThrust(0.7); shake = Math.max(shake, 0.3); break;
+    case 'throwRelease': audio?.swordSwing(1); shake = Math.max(shake, 0.45); break;
+    case 'leap': audio?.roll(); audio?.footstep(1); break;
+    case 'bodyLand': shake = Math.max(shake, Math.min(0.8, 0.25 + d.impact * 0.06)); hitstop = Math.max(hitstop, 0.04); break;
+    case 'groundPound':
+      audio?.kickImpact?.(1); audio?.boneHit?.(1); audio?.bodyFall?.();
+      hitstop = Math.max(hitstop, 0.26); shake = Math.max(shake, 1.5);
+      break;
+    case 'groundTug': audio?.boneHit?.(0.25 + 0.1 * d.n); shake = Math.max(shake, 0.25 + 0.1 * d.n); break;
+    case 'groundFree': audio?.swordSwing(0.7); audio?.fleshSlash?.(0.6); shake = Math.max(shake, 0.5); hitstop = Math.max(hitstop, 0.06); break;
+    // the spear
+    case 'spearWindup': audio?.stabCharge(); break;
+    case 'spearThrow': audio?.swordSwing(1); shake = Math.max(shake, 0.3); break;
+    case 'spearWall':
+      audio?.at(d.point).swordHit(d.surface === 'wood' ? 'wood' : 'stone', 1);
+      audio?.at(d.point).arrowImpact?.(d.surface === 'wood' ? 'wood' : 'stone', d.point.distanceTo(camera.position));
+      if (d.surface === 'stone') sparks.burst(d.point, 0.4);
+      break;
+    case 'spearGround': audio?.at(d.point).arrowImpact?.('ground', d.point.distanceTo(camera.position)); break;
+    case 'spearSkewer': hitstop = Math.max(hitstop, 0.08 + 0.03 * d.n); shake = Math.max(shake, 0.6 + 0.15 * d.n); audio?.at(d.point).boneHit?.(0.8); break;
+    case 'spearGraze': hitstop = Math.max(hitstop, 0.04); shake = Math.max(shake, 0.3); break;
+    case 'spearPinned':
+      audio?.at(d.point).swordHit(d.surface === 'wood' ? 'wood' : 'stone', 1); audio?.at(d.point).boneHit?.(1);
+      if (d.surface === 'stone') sparks.burst(d.point, 0.5);
+      hitstop = Math.max(hitstop, 0.16); shake = Math.max(shake, 1);
+      break;
+    // the hammer
+    case 'hammerWhoosh': audio?.swordSwing(d.power); audio?.roll?.(); break;
+    case 'hammerHit':
+      hitstop = Math.max(hitstop, d.thrown ? (d.killed ? 0.24 : 0.18) : d.killed ? 0.16 : 0.12);
+      shake = Math.max(shake, d.thrown ? 1.25 : 0.9);
+      if (d.thrown) { audio?.at(d.point).boneHit?.(1); audio?.at(d.point).kickImpact?.(1); } // the crunch carries
+      if (d.blocked) audio?.at(d.point).blockClang?.(1);
+      break;
+    case 'hammerThrow': audio?.swordSwing(1); shake = Math.max(shake, 0.35); break;
+    case 'hammerWall':
+      audio?.at(d.point).swordHit(d.surface === 'wood' ? 'wood' : 'stone', 1);
+      if (d.surface === 'stone') sparks.burst(d.point, 0.6);
+      shake = Math.max(shake, 0.3);
+      break;
+    case 'hammerGround': audio?.at(d.point).kickImpact?.(d.hard ? 0.7 : 0.35); break;
+    case 'hammerPickUp': audio?.weaponSwap?.('sword'); break;
+    case 'hammered': hitstop = Math.max(hitstop, 0.14); shake = Math.max(shake, 1.2); hurtFlash = Math.max(hurtFlash, 0.7); screenBlood.hit(0.4); break;
+    case 'bandageStart': audio?.roll?.(); break;
+    case 'bandageWrap': audio?.weaponSwap?.('bow'); break;
+    case 'bandageTie': audio?.weaponSwap?.('sword'); break;
+    case 'arrowPluck': audio?.fleshStab?.(0.3); audio?.hurt?.(0.15); screenBlood.hit(0.15); break;
+    case 'gib': hitstop = Math.max(hitstop, 0.14); shake = Math.max(shake, 1.3); break;
+    case 'bowDrawStart': audio?.bowDrawStart(); break;
+    case 'bowDrawStop': audio?.bowDrawStop(); break;
+    case 'bowRelease': audio?.bowRelease(d.power); break;
+  }
+};
+enemies.onClash = (point, perfect) => {
+  sparks.burst(point, perfect ? 1 : 0.2);
+  const a = audio?.at ? audio.at(point) : audio;
+  if (perfect) a?.perfectClang?.(0.8); else a?.blockClang?.(0.8);
+};
+arrows.onImpact = (kind, point) => {
+  if (kind === 'flesh') { hitstop = Math.max(hitstop, 0.03); return; } // enemy module plays flesh sounds
+  audio?.at(point).arrowImpact(kind, point.distanceTo(camera.position));
+};
+
+// Where the centre of the screen is pointing (for arrows).
+const raycaster = new THREE.Raycaster();
+const ctx = { aimPoint: new THREE.Vector3(), arrows, enemies, colliders: world.colliders };
+function updateAimPoint() {
+  const origin = camera.position;
+  const dir = new THREE.Vector3();
+  camera.getWorldDirection(dir);
+  let best = 250;
+  raycaster.set(origin, dir);
+  raycaster.far = best;
+  const hit = raycaster.intersectObjects(world.arrowTargets, false)[0];
+  if (hit) best = hit.distance;
+  if (enemies) {
+    const eh = enemies.segmentHit(origin, origin.clone().addScaledVector(dir, best), 0);
+    if (eh) best = eh.t * best;
+  }
+  const p = new THREE.Vector3();
+  for (let t = 0.5; t < best; t += 0.5) {
+    p.copy(origin).addScaledVector(dir, t);
+    if (p.y < world.heightAt(p.x, p.z)) { best = t; break; }
+  }
+  ctx.aimPoint.copy(origin).addScaledVector(dir, best);
+}
+
+await player.load(BASE + 'models/player.glb');
+await mp.init(BASE + 'models/player.glb');
+player.initBody(enemies.gore, audio);
+player.position.set(0, world.heightAt(0, 0), 0);
+document.getElementById('loading').remove();
+if (enemies.mode === 'war') applyMode();
+renderParty();
+// an invite link: ?room=CODE joins straight away
+const inviteCode = new URLSearchParams(location.search).get('room');
+if (inviteCode) { netEl.netCode.value = inviteCode.toUpperCase(); mp.join(inviteCode); }
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+const clock = new THREE.Clock();
+const IDLE_INPUT = { down: () => false, wasPressed: () => false, mouseDX: 0, mouseDY: 0, lmb: false, lmbPressed: false, lmbReleased: false, rmbPressed: false, locked: false };
+const _fwd = new THREE.Vector3(), _up = new THREE.Vector3();
+let time = 0;
+function frame() {
+  requestAnimationFrame(frame); // scheduled first: one bad frame logs an error instead of freezing the game
+  const realDt = Math.min(clock.getDelta(), 1 / 20);
+  // the escape menu pauses the fight
+  mp.update(realDt); // the network (and everyone else) doesn't stop for your menu
+  // Online the fight doesn't pause: with the menu open your fighter just stands there (no input reaches it).
+  const online = mp.active, menuOpen = !input.locked && !window.game?.runUnlocked;
+  const ctl = menuOpen ? IDLE_INPUT : input;
+  if (menuOpen && !online) {
+    if (!player.ghost) cam.update(realDt, input, player.position, player.aiming || player.throwAiming, world.heightAt); // keep the menu backdrop framed on the player
+    camera.updateMatrixWorld();
+    renderer.render(scene, window.game?.debugCamera ?? camera);
+    input.endFrame();
+    return;
+  }
+  // Hitstop: the world freezes for a few frames on solid hits; the camera keeps responding.
+  const dt = hitstop > 0 ? realDt * 0.05 : realDt;
+  hitstop = Math.max(0, hitstop - realDt);
+  time += dt;
+
+  if (player.ghost) updateSpectator(realDt);
+  else cam.update(realDt, ctl, player.position, player.aiming || player.throwAiming, world.heightAt);
+  if (shake > 0.001) {
+    camera.position.add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(shake * 0.06));
+    shake *= Math.exp(-realDt * 14);
+  }
+  camera.updateMatrixWorld();
+  camera.getWorldDirection(_fwd);
+  audio?.setListener(camera.position, _fwd, _up.set(0, 1, 0).applyQuaternion(camera.quaternion));
+  if (!player.ghost && (player.weapon === 'bow' || player.weapon === 'spear' || player.weapon === 'hammer')) updateAimPoint();
+  ctx.colliders = enemies ? world.colliders.concat(enemies.colliders) : world.colliders;
+  if (!player.ghost) player.update(dt, ctl, cam, world, ctx);
+  const focus = player.ghost ? spec.pos : player.position;
+  enemies?.update(dt, focus);
+  arrows.update(dt);
+  sparks.update(dt);
+  world.update(dt, time, focus);
+  updateHud(realDt);
+  renderer.render(scene, window.game?.debugCamera ?? camera);
+  input.endFrame();
+}
+frame();
+
+// Handy for debugging in the console. testHit simulates an incoming attack from in front. runUnlocked = true keeps the game running without pointer lock.
+window.game = {
+  THREE, scene, camera, player, world, cam, arrows, renderer, input, audio, enemies, mp,
+  testHit: (type = 'slash', damage = 20) => player.receiveAttack({ type, damage, from: player.position.clone().add(player.forwardVec().multiplyScalar(1.5)) }),
+};
+if (import.meta.env.DEV) import('./sim.js').then((m) => m.installSim(window.game));

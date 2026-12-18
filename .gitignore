@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.DS_Store
+# failed Google Drive downloads (2 KB HTML error pages, not models) — real models are in public/models/
+assets/quaternius-modular-weapons/

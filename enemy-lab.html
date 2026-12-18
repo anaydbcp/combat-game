@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Enemy Lab</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: ui-monospace, monospace; }
+    canvas { display: block; }
+    #help { position: fixed; left: 12px; top: 10px; color: #ddd; font-size: 12px; line-height: 1.5; background: rgba(0,0,0,.45); padding: 8px 10px; pointer-events: none; white-space: pre; }
+    #state { position: fixed; right: 12px; top: 10px; color: #cfc; font-size: 11px; line-height: 1.4; background: rgba(0,0,0,.45); padding: 8px 10px; pointer-events: none; white-space: pre; max-width: 46vw; }
+  </style>
+</head>
+<body>
+  <div id="help">ENEMY LAB  (orbit: drag / wheel)
+1 slash   2 stab   3 arrow   4 headshot arrow
+5 neck slash   6 heart stab   K rapid hits
+C capsules   T time x10   P pause   R kill + reset   D log state</div>
+  <div id="state"></div>
+  <script type="module" src="/src/enemy-lab.js"></script>
+</body>
+</html>

@@ -1,0 +1,432 @@
+# Combat game — feature backlog
+
+Work through these **one at a time, top to bottom**. Finish a task fully, leave the game playable
+(`npm run dev` → localhost:5173, `npm run build` passes), tick it off here, then STOP and let the user play.
+The user clears Claude's context between tasks, so this file is the source of truth: keep notes under each
+task about anything non-obvious that was decided or left for later.
+
+Order = most fun first (user's call: new weapons, bandaging, enemy behaviour first).
+
+---
+
+## [x] 1. Weapons I — Quaternius models, no player dual-wield, the spear (done 2026-12-17)
+- Sword + bow use the Quaternius Modular Weapons pack models (already downloaded in `assets/quaternius-modular-weapons/`).
+- Remove dual wielding swords **for the player only** (enemies will get it in task 5).
+- Spear (Quaternius model), new weapon slot:
+  - LMB tap = quick poke (a short jab, NOT a stab/impale).
+  - LMB hold (charge) = 3 successive pokes.
+  - RMB = throw like an arrow: flies far and fast, skewers through multiple enemies and shoves them back hard;
+    if it hits a wall/tree/rock with bodies on it, they're pinned to that wall and stay there until they die.
+  - Spear pokes into walls get stuck (wrench to remove).
+- Quick fixes bundled here (same code paths):
+  - Wrenching anything out of anywhere = ONE pull (animation should look effortful), not 3.
+  - Nailing an impaled enemy to a wall happens automatically when a wall is close behind them (no "RMB to nail").
+  - Remove the "RUN THROUGH" and "WRENCH OUT/IT FREE" hint text.
+
+## [x] 2. Weapons II — the hammer + gibbing (done 2026-12-17)
+- Hammer (Quaternius Hammer model), new slot.
+  - LMB = very slow, big-windup swing; enemies usually dodge it; a hit launches them a little.
+  - LMB hold (charge) = downslam. Hitting anyone lying down (alive or dead) with it makes them explode into parts.
+  - RMB = throw, huge windup. A hit launches the enemy; if they slam onto the floor they literally explode
+    into chunks/parts (shards everywhere).
+
+## [~] 3. Bandaging (player + enemies) — player part done 2026-12-17; enemy healing done 2026-12-18; plucking still to do
+- E = bandage: player kneels, animated wrapping, physical bandages appear on the wounded body parts.
+  Stops all bleeding and speeds up passive regen until wounded again (fight indefinitely if disciplined).
+- Enemies bandage too: poor success on themselves, better on each other. They sit with weakened friends and
+  make them more resilient (and both are vulnerable while doing it — good hammer targets).
+- Impaled (non-fatally) enemies can pluck the player's sword out of themselves; teammates can pluck spears out.
+
+## [x] 4. War parties + waves + counters (done 2026-12-17)
+- Enemy parties up to 10–20. Smart squad behaviour: split into groups, fall back, flank, rotate in — never one
+  clump — and tuned so a large party is still fightable (few engage at once).
+- ~~Enemies can wield hammers and spears.~~ (done early, 2026-12-17 — see log)
+- Seamless wave system: nicer spawn-in effect; when only a couple are left the next wave starts arriving.
+- Kill and death counters on the HUD.
+
+## [ ] 5. Getting stabbed, escapes, enemy dual-wield, sword pickup
+- Player stabbed: falls to their knees, enemy holds the blade; enemy then pulls the sword out or kicks; either way
+  player ends on the ground. On the ground: Space = get up, C = roll away (picks the best escape path, gets up
+  running). If the enemy's sword stays in you, you can still run (weak, no weapon) to get away and pull it out.
+- Enemies held on the player's sword don't just bleed out: if the player dawdles they grab the blade and rip
+  themselves off / kick the player off keeping the sword in them / kick the player off and the sword comes out
+  with the player.
+- Enemy dual-wield: an enemy with a second sword (pulled from themselves, or yanked out of a teammate instead of
+  healing them, or a sword-less enemy stealing one) wields two, blocks a lot more. Dual stab on player can tear
+  both ways and cut the player in half (death + massive blood fountain); dual slash finisher also halves.
+- Player can pick up a sword from any fallen enemy that held one (not spears/hammers/bows).
+
+## [x] 6. Gore pass (done 2026-12-17)
+- Dead enemies turn subtly grey.
+- Death (bleed-out or killing hit) = blood explosion.
+- More dramatic splatters, including onto enemies and the player (not absurd).
+- Hitting an already-wounded spot does extra damage + big blood burst.
+- Blood splatters on pillars/rocks/trees/objects; pinning someone to something soaks it.
+- Weapons pick up bloodstains.
+- Scene blood is NEVER removed (only on page reload) — not even on player death. On death only the player's own
+  body stains clear; ground/object blood and bodies stay.
+
+## [ ] 7. Air attacks + jumping
+- Every weapon except the bow has a mid-air attack, followed by a short (~1s) cooldown so it can't be spammed:
+  sword = overhead swing, hammer = strong overhead smash, spear = something unique (e.g. a plunging dive-poke).
+- Better jump animation that blends seamlessly with walk/run.
+
+## [x] 8. Ragdoll-ish falls (done 2026-12-18)
+- When anyone dies or falls after being stabbed: somewhat ragdoll so bodies don't clip into the floor and falls
+  look realistic. Walking into bodies must NOT push them around.
+
+## [ ] 9. Animation bug fixes
+- Drawing the bow: the arm spins a bunch.
+- Player's hand looks weirdly morphed — make it look normal.
+- Plucking the sword out of someone: hand sometimes isn't on the hilt (grabs from thin air).
+- When an enemy stabs you, their sword spins.
+
+---
+
+## Notes / decisions log
+(append here as tasks are completed)
+
+### Task 1 (2026-12-17)
+- The `assets/quaternius-modular-weapons/` files are all 2 KB Google-Drive "quota exceeded" pages, NOT models. Real
+  models came from poly.pizza (CC0, Quaternius): `public/models/weapons/{sword,spear,bow,hammer}.glb`, credited in
+  `public/models/CREDITS.txt`. `hammer.glb` (Doublesided Hammer) is already downloaded for task 2.
+- `src/weapons.js`: `loadWeaponModels()` (awaited in main.js before enemies spawn) + `FIT` table (scale / grip /
+  yaw per model). `createSword()` keeps tip at 1.04 m so all old blade constants still hold. The bow's own string
+  mesh is hidden and replaced by the pullable line. `createHammer()` exists (headLocal set) but is unused yet.
+  Procedural meshes remain as fallbacks if a GLB fails to load.
+- Player dual-wield fully removed from player.js (states lift/throw/pound/groundNail, offSword, R-pickup).
+  `src/dual.js` is now unused but kept for enemy dual-wield in task 5. Enemy-side helpers (thrownOff, tossedUp,
+  nailToGround, _updateAir) are still in enemy.js — useful for hammer launches.
+- Wrenching = one click everywhere: wall-stuck sword (PULL_WALL timing, strain + lean back), blade in you
+  (BLADE_PULLS = 1, 0.85 s strain-then-rip), enemy's own stuck sword and enemy pinning the player (one long wrench).
+- Auto wall-nail: 0.1 s after a body stab, if a wall is behind them the player drives them onto it automatically.
+  RMB while impaling = kick off only.
+- Spear (key 3, `src/spear.js` + player.js "the spear" section): LMB poke (type 'stab', power 0.55, never
+  impales, blockable), hold LMB = chamber -> release = 3 pokes (TRIPLE.windows). RMB = javelin throw at the
+  crosshair (44 m/s). `LooseSpear` modes: flight / wall / ground / body. Skewers up to 3 bodies (torso/neck/head
+  hits), carries them ~5 m along the ground; a wall pins them all (enemy.pin, they die there); otherwise the front
+  body goes down with the spear still in it. Limb hits shove + continue. Pokes into walls stick (state
+  'spearStuck': LMB pull, RMB let go). Retrieve any loose spear with LMB within 1.6 m (state 'spearPull').
+  On respawn the old spear stays in the world (abandoned) and you get a fresh one.
+- Enemies read spear pokes (block/back off), the charge (sidestep), and sometimes dive away from an aimed throw.
+- `EnemyManager.segmentHit` `exclude` now accepts a Set.
+
+### Task 2 (2026-12-17)
+- Hammer = key 4 (`src/hammer.js` poses + `LooseHammer`; player.js "the hammer" section; HAMMER_STATES).
+  LMB: SWING (1.4 s, long wind-up, reach ~1.8 m) — blunt hit + `enemy.launch()` a few metres. Enemies dodge it most
+  of the time (`_defend` hammerSwing: min(0.9, 0.35 + skill·0.8)). Hold LMB: up overhead (hammerCharge), release =
+  SLAM: bodies lying within 1.7 m of the impact (dead, or knocked down and still in the 'fall' phase) `explode()`;
+  standing ones within 2.6 m are thrown off their feet. RMB: hurled end over end (21 m/s); the first body it hits
+  is launched with `{ gib: true }` and bursts apart where it lands (or at once if already lying). Then it lies on
+  the ground: LMB within 1.5 m picks it up (hammerPick). Respawn leaves a thrown hammer where it is.
+- The player's arms can't reach the dirt, so the slam's impact point is max(head, 0.9 m) in front of the player.
+- New damage type `blunt` in enemy.js DAMAGE (high trauma, low bleed; caved skull is often lethal; stove-in ribs).
+- `src/gibs.js`: `Gibs.explode(enemy, dir, power)` freezes the skinned mesh, splits triangles by bone into ~17
+  parts (head, chest, upper/fore arms, hands, thighs, shins, feet…), inside faces render as raw meat, plus meat
+  chunks, bone shards, big sprays, a pool. Parts + the weapon stay forever; small chunks capped at 600.
+  `enemy.explode()` disposes the enemy (manager filters it out) and emits 'gib' for shake/hitstop.
+- User request mid-task: only the weapon in hand is shown — nothing slung on anyone's back (player + enemies).
+- Dev-only `src/sim.js` (window.sim, loaded by main.js under vite dev): sim.start/clear/spawn/ai('idle'|'dodge'|
+  'normal')/lay/kill/view/face/fight/status — use it for browser tests.
+- Not done / ideas: the pickup pose doesn't crouch much; the slam leans but the head lands near the feet.
+
+### Extra fixes (2026-12-17, asked between tasks 2 and 3)
+- Arm spin: `twoBoneIK` (ik.js) now sets each arm bone's full orientation (bone along local +Y, elbow hinge on
+  local Z: +Z right arm, -Z left — the rig is mirrored) and blends from the animation by joint positions + roll,
+  never by slerping rotations. The bow-draw arm no longer rolls round.
+- Hands: the rig's knuckle line is each finger bone's local X, palm faces -Z (thumb at -X on the right hand,
+  +X on the left). `curlFingers` folds about X (was Z: fingers bent sideways = the "morphed hand").
+  `gripHandle(wrist, dir)` turns a hand so its fist closes round a handle along dir (thumb toward +dir);
+  `fistCenter(wrist)` = wrist + (0, 0.085, -0.03) in hand space. Player `seatHands()` / enemy `_seatHands()`
+  put the weapon in the right fist and re-IK the left hand so its fist (not wrist) is on the shaft / pommel.
+  Bows are gripped the same way (limbs through the fist).
+- Blade spin: the sword's edge direction (which way the flat faces) no longer follows tiny sideways tip motion;
+  thrusts / held-in-you / blocks keep the flat level, and swings lead with whichever edge is nearer
+  (two edges) — no more rolling the blade round between cuts.
+- Idle carries: spear upright like a staff, hammer hanging head-down and forward (player + enemies).
+- Enemy melee kinds (`enemy.meleeKind`, `setMelee(kind)`; `this.sword` is whatever melee weapon they hold):
+  MELEE_MIX sword 55% / spear 27% / hammer 18%. Spear: POKE or TRIPLE (each poke can land), reach +0.85 m,
+  type 'stab' but never skewers and is blockable. Hammer: wide SWING (60% knockdown) or overhead SLAM (always
+  knocks you down), reach -0.2 m (they close in). Only sword users block. Blocking a hammer with your sword
+  breaks your guard (big stagger). New PLAYER_HIT.blunt; receiveAttack takes { skewer, blockable, knockDown }.
+  sim.spawn(n, { weapon: 'spear' | 'hammer' | 'sword' | 'bow' }).
+
+### Task 3 (player part) log — 2026-12-17
+- E (when anything's stuck in you or bleeding) = see to your wounds: state 'bandage'. Kneel (procedural leg IK:
+  right knee down, left foot planted, hips drop KNEEL_DROP; LEG_HINGE in ik.js — thigh hinge local Z mirrored,
+  shin hinge local +X), weapon laid on the ground beside you. Order: pull any lodged blade out (pullBlade),
+  pluck arrows, then each bleeding part in turn (max 7, worst first).
+- User asked: NO arm animations for bandaging. Instead green healing motes (HealFx in bandage.js, owned by
+  PlayerBody) swirl round the part for WRAP_TIME, then the bandage pops on with a green burst.
+- Bandages wrap tight (user asked): built from the body's own skinned surface (snapshot) between two planes
+  across the part, only triangles whose nearest capsule is that part, pushed out 5 mm, vertex-coloured red where
+  the wounds are (seep). Rigidly parented to the part's bone.
+- Bound wounds stop bleeding. All wounds bound + nothing stuck in you = patchedUp: regen x4 starting 1.5 s after
+  the last hit (vs 7 s), green motes drift off you while it's working. Any new hit clears patchedUp.
+- Moving / C / E again stops it (finished bandages stay). Knockdowns etc abort it (dropEverything).
+  Enemies treat a bandaging player as vulnerable (they come for you).
+
+### Task 3 follow-up (2026-12-17)
+- User: hide the bandage meshes for now — the function (bleeding stops, regen boost) and the green particles stay.
+  `makeBandageFor(job)` / `createBandage` (tight wrap from the skinned surface) are kept, just not called.
+
+### Task 4 log — 2026-12-17
+- Party sizes: PARTY_SIZES = 1,2,3,4,5,6,8,10,12,15,20 (MAX_PARTY 20) in the Esc menu.
+- 1–3 enemies: unchanged (1–2 melee with flanking slot angles, the rest archers).
+- 4+ = war party (`_assignWarParty`, every 0.5 s):
+  - archers: ~22% picked when the wave forms (`ai.archerPref`), plus anyone badly hurt (weakness > 0.65) or
+    swordless, hang back with bows (existing archer AI: cover, peeking, spread angles).
+  - 3 front-liners ('melee', 4 if you're using the bow) at flanking angles (`_meleeSlots`). They keep their place
+    (big score bonus) until spent: ROTATE_TIME 12–20 s at the front or weakness > 0.4, AND a fresh fighter is near.
+    Then they rotate out: `fallbackT` (back away 1.4–2.4 s), and the freshest steps in.
+  - everyone else 'reserve' (`_thinkReserve`): holds a spot on a ring (RESERVE_R 6.2 m, alternate rows +1.4 m)
+    in their squad's sector — squad 0 behind the front line, squads 1/2 at ±1.95 rad (flanks). Shuffles, faces you.
+    Walk up to one (< 2.9 m) and it fights you only if fewer than 4 are engaged, otherwise it gives ground.
+    A death within 5 m makes nearby reserves flinch back.
+  - Still only ONE enemy swing in progress at a time (canAttack), so big parties stay fightable.
+  - Measured: 12-party, 20 s standing still: ~1 attack/s, max 4 within 2.6 m, 59 fps.
+- Waves (`_updateWaves`): next wave starts when <= min(3, max(1, round(0.2 * party))) are left (0 for parties of
+  1–2, then 4 s). Later waves come from SPAWN_R 30 m out, from a new direction, a few at a time (0.32 s apart),
+  squads at slightly different angles, fading in over 1.4 s (weapon appears near the end). RESPAWN_DELAY unused.
+- HUD top right: WAVE · KILLS · DEATHS (#tally; kills = enemies.kills counted once per enemy in _onDeath,
+  deaths counted in main on the player's 'death' event).
+- sim: sim.start() turns waves off; sim.waves(true) / sim.party(n) to test them.
+- Not done / ideas: squads don't coordinate a timed pincer; no spawn-in particles (just the fade, far away).
+
+
+### Faction war, spectator, blood rules (2026-12-17, user requests between tasks)
+- Esc menu MODE: FIGHT THEM (as before) / FACTION WAR. War: RED count, BLUE count (PARTY_SIZES chips), YOU:
+  SPECTATE / JOIN RED / JOIN BLUE. Choices saved in localStorage (combat.mode/side/red/blue). Any mode or side
+  change restarts the field (`enemies.reset()`); count changes add fighters at once.
+- Colours (user): normal play keeps the original green clothes; only in a faction war are the jacket ('Green')
+  and vest ('LightGreen') dyed a muted red / blue (FACTIONS in enemy.js). No other outfit variety (user disliked it).
+- Every enemy has `foe` (the player or an enemy of the other side), chosen every 0.5 s in `_assignFoes`: nearest,
+  load-balanced (4 m penalty per sword already on that target), sticky. All AI reads the foe (position,
+  openings `_foeVulnerable`, defence `_defendVsEnemy`: block cuts, step off thrusts, back off mauls). Roles are
+  assigned per target group (`_rolesFor`): war-party logic for 4+ on one target, else a skirmish (swords close,
+  archers hang back). Enemy-on-enemy hits go through `_hitEnemyFoe` (tryBlock -> clash sparks via
+  mgr.onClash; hammer smashes the guard; slam/most hammer swings knock down via kickedDown).
+- One swing at a time per TARGET (foe.lastAttackedT); archers' shot spacing per faction. Arrows pass through
+  allies (segmentHit skips the shooter's faction); enemy arrows don't hit a player on their side.
+- Waves per faction (`_factionWave`): each side refills from its end of the arena (arena (0,0,-6), sides along
+  warAngle) when it's down to its threshold.
+- Spectator: player.ghost (hidden, not updated, not targeted, no collision); free camera WASD / mouse /
+  Space up / C down / Shift fast (`updateSpectator` in main.js). HUD: RED n · BLUE n · FALLEN r / b.
+- Joined a side: your side never targets you, but your blade still hurts them (friendly fire on).
+- Blood rules (user): bleeding never kills — player blood bottoms out at BLEED_FLOOR (1); enemies at
+  BLOOD_DEATH + 0.1 L (no more shock trauma from blood loss). Low blood = slower (player down to 72% speed below
+  35% blood; enemy weakness from blood capped at 0.6) and fragile: enemy lethal trauma drops from 100 to 35 as
+  blood runs low, and any hit at the floor kills. Pulling a blade / arrow out of yourself can't kill you.
+- Killing blows burst blood everywhere (`bloodBurst` in enemy.js; player deaths from a hit too).
+
+### Task 6 log — 2026-12-17
+- Scene blood is never cleared in play: respawn and `enemies.reset()` no longer call `gore.clearGround()` (kept, unused).
+  Respawn still clears the player's own body stains/wounds. Corpses stay (still capped by MAX_CORPSES = 10).
+- Dead enemies go grey over PALLOR_TIME 7 s (`_startPallor`/`_updatePallor`: skin 60% to a cool grey, clothes 15%).
+- Every enemy death bursts blood (`_deathBurst` in `die(cause, dir, at, burst)`, chest if no wound point); the player's
+  death bursts too (`burstDone` flag avoids a double burst on a killing hit).
+- Body stains moved into `src/stains.js` (`BodyStains`, host = { ready, bounds, caps, segmentHit, _snapshot }). Player
+  and every enemy are droplet receivers now (enemies keep 30 stains / 6 runs). Droplets remember the body they came off
+  (`Droplets.src`) instead of a self flag, so one fighter's blood lands on the next one over.
+- Blood on obstacles: droplets near a world collider (2 m grid) raycast `world.arrowTargets` (28/frame budget, then
+  reuse the last surface hit on that collider as a plane). Upright splats are a separate brighter family
+  (`wallSplats`, WALL_BRIGHT, shaded faces read red not black) + `wallRuns` (streak decals hanging down, only on
+  near-vertical faces, never below the ground). `gore.soak(point, normal, amount)` casts big stains + runs onto the
+  real surface; used when an enemy is pinned (and a few more times while they hang there) and when an enemy pins you.
+- Re-hitting a wound (within 9 cm, same bone): enemy trauma x1.7, bleed x1.8; player damage x1.45, bleed x1.6; both
+  with a blood burst out of the old wound.
+- Weapon bloodstains: `makeStainable(g, seg, reach)` in gore.js (called by createSword/Spear/Hammer) patches the
+  materials with 10 stain capsules (per-pixel, noisy edge, dark red, matte, non-metal). `stainWeaponsAt(point, dir,
+  type, power)` (from Enemy.receiveHit and PlayerBody.wound) finds the nearest weapon segment within reach and paints:
+  stabs from the entry to the point, cuts a smear round the contact, hammer the face. Stains are never cleaned.
+- Tested in browser: no errors, 60 fps with 3 enemies + ~4000 splats; blood survives a player death.
+- Not done / ideas: wall runs are static (don't grow); arrows don't stain; weapon stains don't dry.
+
+- User (2026-12-18): healing motes dialled back (smaller 0.055, ~half brightness, fewer: swirl 1 per 0.07 s, bandage-on burst 10, arrow-out burst 6, patched-up drift ~3/s). Keep them subtle.
+
+### UI / controls / blood perf (2026-12-18, user requests between tasks)
+- Esc menu rebuilt (index.html + `partyEl` markup in main.js): two panels — CONTROLS (key caps + a per-weapon
+  table: left click / hold left / right click) and BATTLE (labelled rows: MODE, ENEMIES or RED/BLUE/YOU). Was
+  broken: mode/side buttons squeezed into 38 px boxes with overlapping text, labels hidden under the chips.
+- Spear + hammer: HOLD LMB = the throw (user). The triple poke (spearCharge/spearTriple) and the downslam
+  (hammerCharge/hammerSlam/slamGround) are gone from the player; RMB does nothing for them now. Tap = poke / swing as
+  before; held past STAB_HOLD_TIME it becomes `startSpearThrow(true)` / `startHammerThrow(true)`: the throw state
+  freezes at THROW_AIM (0.36) of its wind-up while LMB is down (`melee.hold`), camera zooms like the bow
+  (`player.throwAiming`), release lets fly; C rolls out, RMB puts it down. Enemies still dive from an aimed throw and
+  treat a wound-back thrower as open. (Enemy SLAM / TRIPLE moves are untouched.) Thrown hammer still gibs.
+- Weapon switching (player.js `requestWeapon` / `weaponSwitchMode` / `applyPendingWeapon`): presses are buffered
+  0.8 s instead of dropped when busy; interruptible states (recover, tails of swings, held throw, bow draw) switch at
+  once. Crossfade 0.25 → 0.14 s. The swap sound (audio.js weaponSwap) is still ~0.35 s long.
+- Blood performance (user reversed "scene blood never removed"): `Splats` in gore.js now CLUMPS — a splat landing
+  within (r.size + size) * 0.55 of one facing the same way grows it (area-ish, max 1.1 m ground / 0.7 m walls; runs
+  never merge) instead of adding a decal (750 droplets → ~50 decals). Every splat/run/pool FADES: full for
+  SPLAT_HOLD 75 s after it was last added to, then out over SPLAT_FADE 45 s and its slot is freed (per-instance
+  `instAlpha` attribute via onBeforeCompile). Pools: a new pool within 0.55 m of a live one reuses it; > MAX_POOLS 40
+  makes the oldest idle ones start fading. Body stains, weapon stains and gibs are unchanged.
+
+### Faction war to the end, enemy healing, groups & armies (2026-12-18, user request)
+- War has NO respawning (user): `_factionWave` is gone; `_checkWar` sets `enemies.result = { winner, t, left }` once a side
+  has nobody standing (you count for your side while alive). Banner "RED WINS" / "NO ONE LEFT STANDING" (#banner,
+  main.js updateHud), ENTER = new battle (applyMode). Winners wave now and then (Wave clip). Menu count changes don't
+  top a side up once it's decided. You don't respawn in a war (`player.canRespawn`); 4 s after dying you watch as a
+  ghost (body stays). Spectating no longer shows your own screen blood.
+- Enemy healing (enemy.js `_assignCare` / `_thinkCare` / `receiveCare` / `endCare`, both modes): a hurt fighter
+  (weakness > 0.35 or bleeding > 0.012 L/s) with no hostile within CARE_START 7 m gets the nearest healthy teammate
+  (weakness < 0.3, no hostile within 5 m, not a front-liner unless 9 m clear) as a medic: patient steps 2.5 m back
+  from the trouble and kneels, medic kneels at their side for TEND_TIME 4.5 s (green motes, manager-owned HealFx) ->
+  every bleeding wound bound (`w.bandF` 0), trauma x0.6, +0.25 L, `hardy` x0.85 (incoming trauma multiplier, min 0.7).
+  No medic free + badly hurt (and 9 m clear) = self-care: SELF_CARE_TIME 4 s, each wound 45% chance to be slowed
+  (bandF 0.45), trauma x0.9. Max a quarter of a side busy as medics; 3 treatments each; care CD 18 s (6 if
+  interrupted). Hostile within CARE_ABORT 3.2 m, a hit, partner down/dead = both get up. Kneeling = an opening
+  (`_foeVulnerable`) and preferred targets. Kneel = procedural leg IK (`_kneelPose`, same as the player's) + model drop.
+  Care partners ignore each other in `_separate` (it used to push the medic off at 1.5 m).
+- Armies (war only): each side picks a style at the start, shown in the HUD — ARMY_STYLES skirmish (≤3) / WARBAND /
+  ARCHER HOST / SHOCK TROOPS / SHIELD WALL: shares of bows / reserve / flankers, advance speed, and `holdUntil`
+  (lines hold their ground until the strength ratio is that good, or 60 s pass). `_planArmy` splits a side into
+  groups (lines ≤ 6, bows ≤ 6, a flank party, a reserve) formed up at its end: lines abreast at 12 m, bows 17.5 m,
+  reserve 21 m, flankers 13 m and 11 m to one side.
+- `_commandWar` (every 0.5 s, replaces per-fighter foe picking in war): lines advance as a block (anchor moves only
+  when the members are in their formation slots) and charge together within ~9.5 m (or when hit first); a line
+  badly outnumbered where it stands falls back onto its bows. Bows hold 7 m behind their line and focus whoever is
+  nearest it (self-defence if someone's within 6 m); with odds > 2.2 and ≤ 2 enemies left they go in. Reserve waits
+  6 m behind the line, commits when the lines are under 55%, odds > 1.6 after 20 s, it's attacked, or after 55 s.
+  Flankers swing round to 11 m off the enemy's side then hit. Engaged fighters share out enemies near their target
+  (max 3 on one) and then the usual `_rolesFor` (skirmish / war-party ring) applies. Holding fighters are role
+  'reserve' with `ai.holdPos` (formation slot) and fight anyone who walks up. A group's last survivor joins the
+  nearest group still fighting.
+- Point-blank archers: `ai.pointBlank` (40% of bowmen, 12% of others, both modes) keep the bow up down to 2 m:
+  snap draws (0.5 s) under 8 m, step back/sideways between shots, only draw steel under 2 m.
+- Tested: 12 v 12 Archer Host vs Shield Wall ran ~2.5 min to RED WINS (7 left), medic pairs formed mid-battle;
+  isolated test: medic walks over, both kneel, bleeding 0.03 -> 0, trauma 55 -> 33, hardy 0.85; self-care works.
+- Not done / ideas: plucking blades out of teammates (task 3 remainder); groups don't pick terrain / cover as a unit;
+  fight-them mode still uses the old war-party ring (no armies there).
+
+### Thrown hammer + bludgeon wounds (2026-12-18, user request)
+- Thrown hammer no longer gibs/explodes anyone (`LooseHammer.strike`, hammer.js): `applyHit(hit, { type: 'blunt',
+  power: 1, force: THROWN_FORCE 2.2 })`, then `e.launch(vel)` without gib (standing: 7–9 m/s out, 4.2–5.4 up; lying:
+  bounced 2.5–3.5 / 1.6–2.3). Emits 'hammerHit' { thrown, killed, severity } -> main.js: hitstop 0.18 (0.24 if it
+  killed), shake 1.25, extra boneHit + kickImpact at the point. Enemy SLAM / gibs.js untouched (launch {gib} still exists).
+- enemy.js `receiveHit(..., { force })` -> `_assess(..., force)`: trauma x force, bleed x (1 + 0.4·(force-1)). Blunt
+  organs: skull caved (lethal 60%, 90% when force > 1.5), chest 'ribs' (+8) or with force > 1.5 a 55% folded 'chest'
+  (+25 -> lethal), neck = 'spine' (35%·force, +35) else crushed 'windpipe' (+12) — no more carotid jets from a hammer,
+  limbs (LIMB_ZONES) 'bone' snapped (35%·force, +6) — no femoral/brachial bleeds from blunt, belly 'spleen' (+10).
+  Thrown ≈ head/neck lethal, chest ~55% lethal at full health, limbs 30–48 trauma. Broken bones are labels only (no limp).
+- Bludgeon look (`_woundVisual` blunt branch, shared by the player via makeWoundVisual): a big matte purple-red
+  contusion decal (gore.js `bruiseTextures`: blotchy, dark middle, petechiae, dome bump = swelling, renderOrder 2) under a
+  wet `burstTextures` star split (pulped dark centre, 4–7 ragged tears, torn skin flaps, swollen-lip bump). Skull hits that
+  cave in (organ 'skull', player power > 0.7, or force > 1.5) get `crushTextures` instead: a dented crater with skull
+  shards and pulp. Sizes x (0.8 + 0.25·force), chest crush x1.3. Spatter decal round it = `radialSplatterTexture` (a
+  ring, not a line). Streaks: 2 (3 thrown), thinner, spread across the split, half speed (seeping).
+- Blood: `bluntBurst(gore, p, n, dir, amt, power, skull)` (exported from enemy.js; used by `_impactBlood` and
+  PlayerBody.wound) = 7–10 sprays in a ring round the impact + back off the hammer face + heavy gobbets + mist (red haze
+  when big). Player blunt wounds clot over tau 16 s (seep longer); `PlayerBody.wound({ ..., force })` accepted.
+- Extra sounds on enemies: a second boneHit(1) on caved skull / folded chest / snapped bone / thrown; fleshStab for thrown.
+- `sim.bludgeon(e, zone, force)` (sim.js) for testing wounds without aiming.
+- Not done: player.js receiveAttack doesn't pass `force` yet (agent "throws" owns enemy thrown hammers hitting the player).
+- Kill blood (user: "a faded circle that fades out slowly… an arrow headshot looks like a weird circle floating"):
+  the circle was `bloodBurst`'s slow mist puff (0.65 m point sprite growing 3.2x over ~2 s, a smooth disc); at bow range
+  the droplets are sub-pixel (and the main spray flies away from the shooter behind the head), so only the disc showed.
+  Now: Mist shader (gore.js) breaks every puff up with per-puff noise into wisps + a speckle of fine drops, grows 1.5x
+  (was 3.2x) and thins faster; bloodBurst's mist is small/fast/short (life ~0.6 s) and it adds `bloodStreams` (tight jets
+  of big drops that stretch into streaks, readable at range). New `Enemy._killSpray` on any killing hit: arrow/stab
+  kills blow out the far side (headshot = spray + streams + mist out the back of the skull), back-spatter + streams out
+  of the entry toward the shooter, and `wound.spurt`: the killing wound pumps 6–9 (head) / 4–6 weakening, slowing
+  spurts (in `_woundFx`). bluntBurst's hanging haze replaced the same way. Note: mist is also used for landing dust
+  (`_landHard`, gibs) and is blood-coloured there too (unchanged).
+
+### Task 8 log — ragdoll-ish falls (2026-12-18)
+- `src/ragdoll.js` `Ragdoll(model, host)`: Verlet skeleton of 21 particles at the shared rig's joints (hips, hip joints,
+  belly, chest, shoulders, neck, head centre, elbows, wrists, hands, knees, ankles, toes), fixed 1/120 s sub-steps,
+  7 iterations. Rigid pelvis block + rigid chest block joined by a ball joint at the belly; spine bend/twist, neck and
+  folding limits as distance ranges (from the rig's rest pose). Knees: hinge about minus the pelvis right axis (bend
+  forward only, kept in plane); elbows: never bend backwards (hinge may roll with the upper arm); cone limits on the
+  hips, the head, the elbows behind the back. Collides with the terrain (`heightAt` + per-particle radius) and the
+  world's collider circles, with friction; inelastic. Sleeps when still (0.6 s under 6 cm/s); `impulse(point, vel)`
+  / `addVelocity(vel, upper)` wake it.
+- Bones are driven from the particles as rotations relative to the pose when the fall began (frame = bone direction
+  + hinge), so the rig's own axes never matter. Feet are children of Root in this rig: placed at the shin ends.
+- At the start it can chase the animation (drive, 1/s, held then faded): deaths follow the Death clip for ~0.5 s
+  (keeps the authored fall + momentum), then go limp; ground contact stops any clipping. The fighter's root stays put
+  while driven, then follows the pelvis (so pools, targeting, the camera follow the body).
+- Getting up (enemy `_updateDown` rise, player 'down' rise): `beginRecover(dur)` turns + shifts the root so the clip's
+  lying pose lines up with the body, then blends world rotations from the ragdoll into the reversed Death clip.
+- Enemy hooks (enemy.js): `_startRag(dir, opts)` from `_fall` (every death), `kickedDown`, wall tear-off (pitches
+  forward limp; the old `topple` is no longer used), landing from `air`, `launch` without gib (`_launchRag`: flies as a
+  ragdoll; `_ragLand` -> `_landHard`). Hits on a lying body knock it (receiveHit -> rag.impulse; blunt hardest).
+  Stopped for impale (alive), nailToGround, liftOnBlades, tossedUp. A corpse carried on a spear: root moves are
+  applied to the particles. Settled corpses (deathT > 4, asleep) skip the mixer and the rag write entirely.
+- Player hooks (player.js): `startRag`, knockDown (now `knockDown(dir, { hammer })`), die (pinned/topple -> forward
+  push, else Death clip drive), rise recover, respawn stops it. While ragdolled the player's own collision is off.
+- No collision between living fighters and ragdolls either way: walking into a body never shoves it.
+- User request (same session): knocked down by a hammer (`receiveAttack` blunt + knockDown) = `down.stayDown`: you
+  lie there until you move / press Space (after DOWN_MIN).
+- Bugs found while testing: seeding the knee hinge from the idle (left leg turned out) made a sideways knee;
+  pushing a straight joint "past the line" and capping limb straightness both made legs buzz.
+
+### Enemy throws + healing punish (2026-12-18, user request)
+- Enemy throws (enemy.js "throwing the spear / hammer" methods + EnemyManager thrownSys/addThrown/updateThrown/canThrow):
+  spear / hammer wielders sometimes throw at THROW_MIN 5 – THROW_MAX 16 m (clear line, no teammate in the way, facing,
+  weakness < 0.75). Chance THROW_RATE spear 0.14/s, hammer 0.09/s (x1.3 for reserves waiting their turn), per-fighter
+  THROW_CD 9–15 s, any target gets at most one wind-up at a time and THROW_GAP 3.5 s between throws (1.2 s if he's down
+  or kneeling). The throw is an `attack` of kind 'throw' using the player's own THROW / HURL poses slowed THROW_SLOW
+  (1.55 / 1.45: ~0.7 s from wind-up to release) + the stabCharge tell; it blocks other swings at that target until the
+  release. Speeds THROW_SPEED spear 27, hammer 18 m/s; aimed at the chest (lower if down / kneeling), leading, drop
+  allowed, error by distance / weakness / skill.
+- Flight reuses LooseSpear / LooseHammer with an owner: `sys.owner` (thrower) + `sys.player`. They never hit the
+  thrower's side (spear hitSet.faction / hammer segmentHit exclude = owner), and hit the player through
+  `player.hitByThrown({ kind, hit, dir, from, attacker, mesh })` (new, player.js):
+  spear — sword block deflects it (it clatters down, harmless); else stab damage x1.3 + stagger, and on a torso / belly
+  hit THROWN_SPEAR_LODGE 50% it goes through and STAYS IN you (`lodgeThrownSpear`: body.skewer exit wound + impaledBy,
+  same as an enemy sword left in you: shuffle only, R / E wrenches it out); a roll's i-frames let it fly past.
+  hammer — blunt damage x1.7 (THROWN_HAMMER_DMG) with wound force 2.2 (bludgeon's bruise / crushed skull) +
+  knockDown(dir, { hammer: true }); a sword guard is smashed (guardBroken + 12). Never gibs.
+  Misses land as usual (walls / ground). Enemy-vs-enemy (war) uses the existing body-hit code (skewer / launch).
+- After the throw they're empty-handed through the follow-through, then draw a sword (`_drawSidearm`, a plain
+  createSword). `ai.fetch`: once it has landed they walk back for it (`_fetchTick`) unless a foe is within 3.2 m of
+  them or 4 m of the weapon (then they fight with the sword and look again in 1.5–3 s), give up past 30 m; pickup =
+  attack kind 'pickup' (hammer.js PICKUP pose on one knee, grab at PICKUP_GRAB) -> the sidearm is dropped from the scene
+  and they hold the spear / hammer again (pulled out of anyone it's in). A spear lodged in the player is lost to them.
+- Healing punishment: `mgr.isPunisher(e)` (once a frame): player kneeling (state 'bandage') -> the 2 nearest non-archer
+  fighters within 14 m (hammers count 2.5 m nearer), lying down ('down') -> 1. Punishers (`ai.punish`) drop out of
+  the reserve ring, sprint straight in (5.4 m/s, no flanking slot), don't stop to fetch, and the pair may swing
+  together (canAttack: 0.25 s apart, ignoring each other's swing in progress). Everyone, against a kneeling / lying
+  foe (`_foeLow`): hammers always SLAM (engage range -0.4 m to be right over him), swords always thrust, spears
+  favour the flurry, and thrusts / pokes are aimed down (`_lowerThrust`); spear users at range throw (2.5/s chance);
+  archers drop their cooldown for a quick shot. Fairness: nobody swings at the player in his first DOWN_GRACE 1 s
+  on the ground.
+- An enemy SLAM that lands on the player while kneeling (bandage) or lying (down) = `player.explode(dir, power, gibs)`
+  (new): gibs.js on a host { root, position, bones.Abdomen, skinned (the player's skinned meshes) }, the held weapon
+  (a clone) and any spear stuck in you fly as pieces, state 'dead' + 'death' (die()'s bookkeeping inline), ragdoll
+  stopped, model hidden, `gibbed = true` ('gib' event: hitstop + shake). updateAttachments hides held weapons while
+  gibbed; respawn() shows the model again. (Thrown hammers never gib anyone.)
+- receiveAttack takes `force` (passed to body.wound) for the thrown hammer.
+- sim: sim.spawn(1, { weapon: 'spear' | 'hammer', ahead: 9, ai: 'normal' }); sim.throwAt(e) (throws now, then fetches);
+  sim.thrown(); sim.wound(zone) / sim.kneel() (start bandaging) ; sim.fight(); sim.explode().
+- Not done / ideas: no shout / voice when they spot you kneeling (no such sound yet); the player can't pick up an
+  enemy's thrown weapon; enemy-vs-enemy slams on kneeling foes don't gib (player only, as asked).
+
+### Online PvP multiplayer + GitHub Pages (2026-12-18, user request)
+- Hosted on GitHub Pages (static only), so there's no game server. `src/net.js`: PeerJS (WebRTC) rooms; the public
+  PeerJS broker does signalling only. The host's peer id = prefix + a 5-letter room code; clients connect to the
+  host, who relays (star topology). Invite link = `?room=CODE` (auto-joins). PeerJS's default STUN/TURN is used.
+- `src/multiplayer.js`: each client owns its own fighter and sends a pose snapshot at 20 Hz (root, model, every bone
+  quat + pos, each weapon's world transform, flags: dead / blocking + block time / i-frames / down, name, K/D).
+  `RemotePlayer` = SkeletonUtils clone of a fresh player.glb + its own `PlayerBody` (capsules, wound decals), played
+  back 110 ms behind with interpolation.
+- Hits are attacker-authoritative: remote fighters are listed in `enemies.extraTargets`, so `enemies.segmentHit` /
+  `applyHit` route every weapon (sword, spear, hammer, arrows, thrown spear/hammer) to `RemotePlayer.receiveHit`,
+  which sends `hit` to the victim and shows the wound at once. The victim runs its own `receiveAttack` (damage,
+  wound, stagger / hammer knockdown) and broadcasts `wound` so third players see it. Blocks: the attacker reads the
+  victim's latest blocking flag (`tryBlock`, sends `blocked` → victim `remoteBlocked()` gets the riposte window);
+  if the victim's own client says blocked it sends `blockedYou` → attacker recoils.
+- No impaling / skewering of remote players (`!e.remote` in player.js + spear.js): no shared-state hostage locks.
+- PvP is MUCH tougher (user): `PVP` in multiplayer.js — damage x0.22, bleed x0.3, regen x2.5 (Player
+  `damageScale` / `bleedScale` / `regenScale`). A sword cut does ~3-5 blood, a hammer swing ~6-9.
+- In a room: mode 'pvp' (no AI, no waves), respawn on a ring 7-13 m from the middle away from others. Kill credit =
+  last player to hit you within 15 s. HUD tally = room code + everyone's K/D + kill feed.
+- Online the Esc menu does NOT pause: your fighter stays in the world with no input (IDLE_INPUT in main.js).
+- Remote arrows are shown (re-fired locally as `harmless`); the shooter's client decides hits.
+- `vite.config.js` base './' and model URLs use `import.meta.env.BASE_URL` (works at /combat-game/).
+  `.github/workflows/pages.yml` builds and deploys on every push to main.
+- Not done / later: co-op vs AI online (the enemy sim is local-only), remote bow string pull, interpolated hit
+  rewind (hits are judged against the ~110 ms-old pose you see).

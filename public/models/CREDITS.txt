@@ -1,0 +1,8 @@
+player.glb — "Adventurer" character by Quaternius (CC0 1.0, public domain)
+Source: https://poly.pizza/m/5EGWBMpuXq  (from Quaternius' Ultimate Animated Character packs)
+
+weapons/*.glb — from Quaternius' Modular/Medieval Weapons models (CC0 1.0, public domain), via poly.pizza:
+  sword.glb  "Sword"              https://poly.pizza/m/9lLmH8Et4K
+  spear.glb  "Spear"              https://poly.pizza/m/fH1zmvjPNx
+  bow.glb    "Wooden Bow"         https://poly.pizza/m/QnpqjLSKFU
+  hammer.glb "Doublesided Hammer" https://poly.pizza/m/UIXvQ73DS1
