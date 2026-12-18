@@ -47,6 +47,23 @@ export const SLAM = {
   ],
 };
 
+// Jump + LMB in the air: hauled up overhead (held there until you come down), then driven into the ground on landing.
+// Anyone it catches on the way down takes the head; around the impact, bodies lying on the ground burst apart and
+// anyone standing is battered and thrown off their feet.
+export const DIVE_HOLD = 0.2;   // u: chambered overhead, held here while falling
+export const DIVE_HIT = 0.34;   // u: the head meets the ground
+export const DIVE = {
+  name: 'hammerDive', duration: 1.0, active: [DIVE_HOLD, DIVE_HIT + 0.02], power: 1, lunge: [0, 0, 0],
+  keys: [
+    k(0, ...Object.values(HAMMER_GUARD)),
+    k(DIVE_HOLD, ...Object.values(HAMMER_CHAMBER)),
+    k(DIVE_HIT, [0.02, 0.72, 0.62], [0, -0.88, 0.48], 0, 0.8),
+    k(0.62, [0.02, 0.75, 0.6], [0, -0.88, 0.48], 0, 0.75),            // stays buried a moment
+    k(1, ...Object.values(HAMMER_GUARD)),
+  ],
+};
+export const DIVE_RADIUS = 2.3;  // around the impact point
+
 // RMB: heaved over the right shoulder and hurled end over end. The left hand lets go at the top.
 export const HURL_RELEASE = 0.55;
 export const HURL = {

@@ -4,7 +4,7 @@ import * as THREE from 'three';
 import { bloodBurst } from './enemy.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { createSword, createBow, createArrowMesh, setSwordGlint, SOCKETS, createSpear, SPEAR_TIP, createHammer, HAMMER_HEAD, HAMMER_FACE } from './weapons.js';
-import { HAMMER_GUARD, SWING, HURL, HURL_RELEASE, PICKUP, PICKUP_GRAB, hammerRecover, LooseHammer } from './hammer.js';
+import { HAMMER_GUARD, SWING, DIVE, DIVE_HOLD, DIVE_HIT, DIVE_RADIUS, HURL, HURL_RELEASE, PICKUP, PICKUP_GRAB, hammerRecover, LooseHammer } from './hammer.js';
 import { SPEAR_GUARD, POKE, THROW, THROW_RELEASE, spearRecover, LooseSpear, spearQuat } from './spear.js';
 import { worldPos, worldQuat, rotateBoneWorld, twoBoneIK, armLength, curlFingers, segmentDistance, gripHandle, fistCenter, LEG_HINGE } from './ik.js';
 import { createBandage } from './bandage.js';
@@ -50,7 +50,7 @@ const SWAP_FADE = 0.14;         // idle / carry crossfade on a weapon change (wa
 // Spear
 const SPEAR_STATES = new Set(['spearPoke', 'spearThrow', 'spearStuck', 'spearPull']);
 const SPEAR_THROW_SPEED = 44;
-const HAMMER_STATES = new Set(['hammerSwing', 'hammerThrow', 'hammerPick']);
+const HAMMER_STATES = new Set(['hammerSwing', 'hammerThrow', 'hammerPick', 'hammerDive']);
 const HAMMER_THROW_SPEED = 21;
 const HAMMER_REACH = 1.5;
 const THROW_AIM = 0.36;         // spear / hammer throws: holding LMB freezes the wind-up here (aim), release lets fly
@@ -807,6 +807,7 @@ export class Player {
             if (input.lmbPressed && this.hammerRetrievable) { this.startHammerPick(); break; }
           } else {
             if (input.lmbPressed && !this.airborne) { this.startHammerSwing(move); break; }
+            if (input.lmbPressed && this.airborne) { this.startHammerDive(); break; } // jump slam
           }
         } else if (this.weapon === 'spear') {
           if (this.spearOut) {
@@ -1000,6 +1001,24 @@ export class Player {
           if (input.wasPressed('KeyC')) this.queued = 'roll';
         }
         if (u >= 0.82 && this.queued) { this.consumeQueued(move); break; }
+        if (u >= 1) { this.melee = null; this.setState('move'); }
+        break;
+      }
+      case 'hammerDive': {
+        const m = this.melee;
+        if (this.airborne) {
+          // up overhead and held there on the way down; it hits whoever is under you as you fall
+          this.stateTime = Math.min(this.stateTime, DIVE_HOLD * m.duration);
+          this.vy = Math.min(this.vy, this.stateTime >= DIVE_HOLD * m.duration * 0.6 ? -6 : this.vy); // the weight drags you down
+          desired.copy(this.vel).setY(0);
+          accel = 0.5;
+          break;
+        }
+        const u = this.stateTime / m.duration;
+        if (!m.swingEmitted) { m.swingEmitted = true; this.emit('hammerWhoosh', { power: 1 }); }
+        if (u >= DIVE_HIT && !m.impacted) { m.impacted = true; this.hammerImpact(ctx); }
+        accel = 14;
+        if (u > 0.8 && input.wasPressed('KeyC')) { this.melee = null; this.startRoll(move, input); break; }
         if (u >= 1) { this.melee = null; this.setState('move'); }
         break;
       }
@@ -2389,6 +2408,45 @@ export class Player {
     this.startMelee(SWING, keysFrom(start, SWING), 'hammerSwing', { hitType: 'blunt', power: SWING.power, fresh: true });
     this.prevHead = null;
     this.upper.play('Idle_Sword', { fade: 0.15 });
+  }
+
+  // Jump + LMB: the overhead plunge (hammer.js DIVE).
+  startHammerDive() {
+    if (this.hammerOut) return;
+    const start = this.procW > 0.5 ? this.procPose : HAMMER_GUARD;
+    this.startMelee(DIVE, keysFrom(start, DIVE), 'hammerDive', { hitType: 'blunt', power: DIVE.power });
+    this.prevHead = null;
+    this.vy = Math.min(this.vy, 1.5); // no more rising: the weight comes up over your head and you drop
+    this.upper.play('Idle_Sword', { fade: 0.15 });
+    this.emit('spearWindup');
+  }
+
+  // The jump slam lands: bodies on the ground around it burst apart, anyone standing is battered off their feet.
+  hammerImpact(ctx) {
+    const enemies = ctx.enemies;
+    const head = this.hammer.localToWorld(new THREE.Vector3(0, HAMMER_HEAD, 0));
+    const at = this.position.clone().addScaledVector(this.forwardVec(), 1.1);
+    at.y = head.y;
+    this.emit('groundPound', { point: head.clone() });
+    if (!enemies) return;
+    const m = this.melee;
+    for (const e of [...enemies.enemies]) {
+      if (e.gibbed || e.fading || e.disposed || m?.hit.has(e)) continue;
+      const d = Math.hypot(e.position.x - at.x, e.position.z - at.z);
+      if (d > DIVE_RADIUS) continue;
+      const out = new THREE.Vector3(e.position.x - at.x, 0, e.position.z - at.z);
+      if (out.lengthSq() < 1e-4) out.copy(this.forwardVec());
+      out.normalize();
+      const lying = !!e.down || !e.alive || !!e.rag?.active;
+      if (lying) { e.explode(out.clone().setY(-0.5).normalize(), 1.2); continue; } // flat on the floor: burst apart
+      // standing: the shock and the head knock them off their feet
+      const top = e.position.clone(); top.y += 1.9;
+      const hit = enemies.segmentHit(top, e.position.clone().setY(e.position.y + 0.9), 0.2);
+      const k = 1 - d / DIVE_RADIUS;
+      if (hit && hit.enemy === e) enemies.applyHit(hit, { type: 'blunt', dir: new THREE.Vector3(out.x * 0.4, -1, out.z * 0.4).normalize(), power: 0.55 + 0.45 * k });
+      if (!e.gibbed && !e.impaled && e.alive) e.launch?.(out.multiplyScalar(3 + 3 * k).setY(2.5 + 2 * k));
+      m?.hit.add(e);
+    }
   }
 
   startHammerThrow(hold = false) {

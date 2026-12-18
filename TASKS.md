@@ -430,3 +430,9 @@ Order = most fun first (user's call: new weapons, bandaging, enemy behaviour fir
   `.github/workflows/pages.yml` builds and deploys on every push to main.
 - Not done / later: co-op vs AI online (the enemy sim is local-only), remote bow string pull, interpolated hit
   rewind (hits are judged against the ~110 ms-old pose you see).
+
+### Hammer jump slam (2026-12-18, user request)
+- Jump + LMB with the hammer = `hammerDive` (hammer.js DIVE): chambered overhead and held while falling (you're
+  dragged down at ≥6 m/s), hits whoever the head passes through on the way down, then on landing `hammerImpact()`:
+  within DIVE_RADIUS (2.3 m) of a point 1.1 m in front, anyone lying down / ragdolled / dead EXPLODES (Enemy.explode),
+  anyone standing takes a blunt hit (power 0.55–1 by distance) and is launched off their feet. C rolls out of the tail.
