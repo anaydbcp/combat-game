@@ -1,33 +1,15 @@
-// Peer-to-peer rooms over WebRTC (PeerJS). No game server: the page can be hosted anywhere static (GitHub Pages).
-// The host's peer id is derived from a short room code; everyone else connects to the host, and the host relays
-// every message to the rest (a star). Messages are plain objects: { t: type, from: senderId, to?: targetId, ... }.
-import { Peer } from 'peerjs';
+// Online rooms through a small relay on Cloudflare (server/): every player holds one WebSocket to the room, and
+// whatever one sends reaches everyone else (or only its `to`), stamped with who sent it. A WebSocket to Cloudflare
+// gets through any home router, hotspot or school network, which direct browser-to-browser links often can't.
+// The game itself still runs on the HOST's machine (the room only carries its messages), and hosting takes the key
+// in .env.development.local: only the full game running on your own computer can open a room.
+// Messages are plain objects: { t: type, from: senderId, to?: targetId, ... }; top-level binary fields (ArrayBuffer
+// or typed arrays) travel as raw bytes beside the JSON.
 
-const PREFIX = 'cg-duel-7f3a-'; // namespaces our room codes on the public PeerJS broker
+const SERVER = (import.meta.env.VITE_SERVER_URL || '').replace(/^http/, 'ws').replace(/\/$/, '');
+const HOST_KEY = import.meta.env.VITE_HOST_KEY || '';
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-
-// How two browsers find a way to each other. STUN finds a direct route; that fails across many home routers, phone
-// hotspots and school networks, and then only a TURN relay gets through (PeerJS's own relays are gone).
-// The relay is Cloudflare's TURN: when you run the game locally, the dev server (vite.config.js) mints short-lived
-// credentials from the key in .env.local and serves them at /__ice. Only the HOST needs a relay: a friend reaches
-// the host's relay address from any network, so the public join-only site doesn't need one (or the key).
-const STUN = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
-let icePromise = null, iceAt = 0;
-function iceServers() {
-  if (!import.meta.env.DEV) return Promise.resolve(STUN);
-  if (!icePromise || performance.now() - iceAt > 6 * 3600e3) { // credentials last a day: fetch fresh now and then
-    iceAt = performance.now();
-    icePromise = fetch(import.meta.env.BASE_URL + '__ice')
-      .then((r) => r.json())
-      .then((d) => {
-        if (d.error) console.warn('[net] no TURN relay:', d.error);
-        return [...STUN, ...(d.iceServers ?? [])];
-      })
-      .catch((e) => { console.warn('[net] no TURN relay:', e); icePromise = null; return STUN; });
-  }
-  return icePromise;
-}
-const hasRelay = (servers) => servers.some((s) => [].concat(s.urls).some((u) => /^turns?:/.test(u)));
+const enc = new TextEncoder(), dec = new TextDecoder();
 
 export function makeRoomCode() {
   let s = '';
@@ -35,118 +17,150 @@ export function makeRoomCode() {
   return s;
 }
 
+// ---------- the payload: [u32 json length][json][u32 length + bytes per binary field] ----------
+function pack(msg) {
+  const bin = [], keys = [];
+  const plain = {};
+  for (const [k, v] of Object.entries(msg)) {
+    if (v instanceof ArrayBuffer) { keys.push(k); bin.push(new Uint8Array(v)); }
+    else if (ArrayBuffer.isView(v)) { keys.push(k); bin.push(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)); }
+    else plain[k] = v;
+  }
+  if (keys.length) plain.$bin = keys;
+  const json = enc.encode(JSON.stringify(plain, (_k, v) => (ArrayBuffer.isView(v) ? Array.from(v) : v)));
+  let n = 4 + json.length;
+  for (const b of bin) n += 4 + b.length;
+  const out = new Uint8Array(n), dv = new DataView(out.buffer);
+  dv.setUint32(0, json.length, true); out.set(json, 4);
+  let o = 4 + json.length;
+  for (const b of bin) { dv.setUint32(o, b.length, true); out.set(b, o + 4); o += 4 + b.length; }
+  return out;
+}
+function unpack(bytes) {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const jl = dv.getUint32(0, true);
+  const msg = JSON.parse(dec.decode(bytes.subarray(4, 4 + jl)));
+  let o = 4 + jl;
+  for (const k of msg.$bin ?? []) {
+    const l = dv.getUint32(o, true);
+    msg[k] = bytes.slice(o + 4, o + 4 + l).buffer; // a fresh ArrayBuffer of its own
+    o += 4 + l;
+  }
+  delete msg.$bin;
+  return msg;
+}
+// the frame the room reads: [u16 header length][header JSON][payload]
+function frame(header, payload) {
+  const h = enc.encode(JSON.stringify(header));
+  const out = new Uint8Array(2 + h.length + payload.length);
+  out[0] = h.length & 255; out[1] = h.length >> 8;
+  out.set(h, 2); out.set(payload, 2 + h.length);
+  return out;
+}
+
 export class Net {
   constructor() {
-    this.peer = null;
+    this.ws = null;
     this.id = null;
     this.code = null;
     this.isHost = false;
-    this.conns = new Map();   // host: every client; client: just the host
     this.status = 'offline';  // offline | connecting | online | error
     this.error = '';
     this.onMessage = null;    // (msg) => void
-    this.onPeerLeave = null;  // (id) => void
+    this.onPeerLeave = null;  // (id) => void ('*': everyone, the host is gone)
     this.onStatus = null;     // () => void
-    this.relay = false;       // a TURN relay is set up (see iceServers)
-    this._gen = 0;            // bumped by leave(): a connect still fetching its relay credentials gives up
-  }
-
-  // fetch the relay credentials, then build the peer (unless leave() was called meanwhile)
-  _peer(id, then) {
-    const gen = this._gen;
-    iceServers().then((servers) => {
-      if (gen !== this._gen) return;
-      this.relay = hasRelay(servers);
-      const opts = { config: { iceServers: servers } };
-      then(this.peer = id ? new Peer(id, opts) : new Peer(opts));
-    });
+    this._ping = null;
   }
 
   get online() { return this.status === 'online'; }
+  static get canHost() { return !!(SERVER && HOST_KEY); }
 
   _setStatus(s, err = '') { this.status = s; this.error = err; this.onStatus?.(); }
 
-  host(code = makeRoomCode()) {
+  host(code = makeRoomCode(), tries = 3) {
     this.leave();
-    this.code = code.toUpperCase();
+    if (!SERVER) return this._setStatus('error', 'no game server set (VITE_SERVER_URL)');
+    if (!HOST_KEY) return this._setStatus('error', 'no host key (VITE_HOST_KEY in .env.development.local)');
     this.isHost = true;
-    this._setStatus('connecting');
-    this._peer(PREFIX + this.code, (peer) => {
-      peer.on('open', (id) => { this.id = id; this._setStatus('online'); });
-      peer.on('connection', (c) => this._wire(c));
-      peer.on('error', (e) => {
-        if (e.type === 'unavailable-id') this._setStatus('error', 'that room code is taken — try again');
-        else this._setStatus('error', e.message || String(e.type));
-      });
-      peer.on('disconnected', () => { if (this.peer === peer && !peer.destroyed) peer.reconnect(); });
-    });
+    this._open(code, 'host', (why) => (why === 'that room code is taken' && tries > 1 ? (this.host(makeRoomCode(), tries - 1), true) : false));
   }
 
   join(code) {
     this.leave();
-    this.code = code.trim().toUpperCase();
+    if (!SERVER) return this._setStatus('error', 'no game server set');
     this.isHost = false;
+    this._open(code.trim(), 'client');
+  }
+
+  // retry(reason) → true when it took care of a refusal itself
+  _open(code, role, retry) {
+    this.code = code.toUpperCase();
     this._setStatus('connecting');
-    this._peer(null, (peer) => {
-      peer.on('open', (id) => {
-        this.id = id;
-        const c = peer.connect(PREFIX + this.code, { reliable: true });
-        this._wire(c);
-        // the room exists (no 'peer-unavailable') but no route opened: a network in between is in the way
-        setTimeout(() => { if (this.peer === peer && this.status === 'connecting') this._setStatus('error', "found the room but couldn't reach the host: ask them to set up a relay"); }, 15000);
-      });
-      peer.on('error', (e) => {
-        if (e.type === 'peer-unavailable') this._setStatus('error', 'no room with that code');
-        else this._setStatus('error', e.message || String(e.type));
-      });
-    });
-  }
-
-  _wire(c) {
-    c.on('open', () => {
-      this.conns.set(c.peer, c);
-      if (!this.isHost) this._setStatus('online');
-    });
-    c.on('data', (msg) => {
-      if (!msg || typeof msg !== 'object') return;
-      if (this.isHost) {
-        msg.from = c.peer; // the host vouches for who sent it
-        this._relay(msg, c.peer);
+    const q = new URLSearchParams({ role });
+    if (role === 'host') q.set('key', HOST_KEY);
+    const ws = this.ws = new WebSocket(`${SERVER}/room/${encodeURIComponent(this.code)}?${q}`);
+    ws.binaryType = 'arraybuffer';
+    const mine = () => this.ws === ws;
+    const timer = setTimeout(() => { if (mine() && this.status === 'connecting') { this._drop(); this._setStatus('error', "couldn't reach the game server"); } }, 12000);
+    ws.onmessage = (e) => {
+      if (!mine()) return;
+      if (typeof e.data === 'string') {
+        if (e.data === 'pong') return;
+        let c; try { c = JSON.parse(e.data); } catch { return; }
+        if (c.type === 'welcome') {
+          clearTimeout(timer);
+          this.id = c.id;
+          this._ping = setInterval(() => { if (ws.readyState === 1) ws.send('ping'); }, 25000); // keeps the line open
+          this._setStatus('online');
+        } else if (c.type === 'leave') {
+          if (this.isHost) this.onPeerLeave?.(c.id);
+          else this.onMessage?.({ t: 'leave', from: c.id });
+        } else if (c.type === 'hostgone') this._hostGone();
+        return;
       }
+      const bytes = new Uint8Array(e.data);
+      const hl = bytes[0] | (bytes[1] << 8);
+      let msg;
+      try {
+        const head = JSON.parse(dec.decode(bytes.subarray(2, 2 + hl)));
+        msg = unpack(bytes.subarray(2 + hl));
+        msg.from = head.from; // the room vouches for who sent it
+      } catch (err) { console.warn('[net] bad message', err); return; }
+      if (!msg || typeof msg !== 'object') return;
       if (!msg.to || msg.to === this.id) this.onMessage?.(msg);
-    });
-    const gone = () => {
-      if (!this.conns.has(c.peer)) return;
-      this.conns.delete(c.peer);
-      if (this.isHost) { this.onPeerLeave?.(c.peer); this._relay({ t: 'leave', from: c.peer }, c.peer); }
-      else { this.onPeerLeave?.('*'); this._setStatus('error', 'the host left'); }
     };
-    c.on('close', gone);
-    c.on('error', gone);
+    ws.onclose = (e) => {
+      clearTimeout(timer);
+      if (!mine()) return;
+      const was = this.status;
+      this._drop();
+      if (e.code === 4000) { if (!retry?.(e.reason)) this._setStatus('error', e.reason); }
+      else if (was === 'online' && !this.isHost) this._hostGone();
+      else this._setStatus('error', was === 'online' ? 'lost the connection to the game server' : "couldn't reach the game server");
+    };
   }
 
-  // host only: pass a message on to everyone but its sender (or only to its target)
-  _relay(msg, except) {
-    for (const [id, c] of this.conns) {
-      if (id === except || !c.open) continue;
-      if (msg.to && msg.to !== id) continue;
-      c.send(msg);
-    }
+  _hostGone() {
+    this._drop();
+    this.onPeerLeave?.('*');
+    this._setStatus('error', 'the host left');
+  }
+
+  _drop() {
+    clearInterval(this._ping); this._ping = null;
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) { ws.onmessage = ws.onclose = null; if (ws.readyState <= 1) ws.close(1000); }
   }
 
   send(msg) {
-    if (!this.online) return;
+    if (!this.online || this.ws?.readyState !== 1) return;
     msg.from = this.id;
-    if (this.isHost) this._relay(msg, null);
-    else for (const c of this.conns.values()) if (c.open) c.send(msg);
+    this.ws.send(frame(msg.to ? { to: msg.to } : {}, pack(msg)));
   }
 
   leave() {
-    this._gen++;
-    for (const c of this.conns.values()) c.close();
-    this.conns.clear();
-    this.peer?.destroy();
-    this.peer = null;
+    this._drop();
     this.id = null;
     this.code = null;
     this.isHost = false;

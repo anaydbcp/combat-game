@@ -208,7 +208,6 @@ function renderParty() {
   netNote.textContent = st === 'connecting' ? (mp.net.isHost ? 'opening a room…' : `joining ${mp.net.code}…`)
     : st === 'error' ? `couldn't connect: ${mp.net.error}`
     : st === 'online' ? `ROOM ${mp.net.code} · ${mp.playerCount === 1 ? 'just you so far: send the invite link' : `${mp.playerCount} fighters`}`
-      + (host && !mp.net.relay ? ' · no relay set up: friends on some networks can\'t get in' : '')
       + (client ? ` · the host runs the game: ${{ fight: 'CO-OP VS AI', war: 'FACTION WAR', pvp: 'DUEL' }[enemies.mode]} · ${ruleText}` : '')
     : 'HOST your current game (anyone can join it), or JOIN with a code';
   // only the host (or you, alone) sets the game up; everyone picks their own side in a war
