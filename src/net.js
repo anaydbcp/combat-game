@@ -6,6 +6,21 @@ import { Peer } from 'peerjs';
 const PREFIX = 'cg-duel-7f3a-'; // namespaces our room codes on the public PeerJS broker
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
+// How two browsers find a way to each other. STUN finds a direct route; that fails across many home routers, phone
+// hotspots and school networks, and then only a TURN relay gets through. PeerJS's own relays are gone, so a relay
+// comes from VITE_ICE_SERVERS (.env.local, a JSON array of RTCIceServer, e.g. from metered.ca's free tier).
+// Only the HOST needs one: a friend reaches the host's relay address from any network.
+function iceServers() {
+  const servers = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }];
+  try {
+    const extra = JSON.parse(import.meta.env.VITE_ICE_SERVERS || '[]');
+    if (Array.isArray(extra)) servers.push(...extra);
+  } catch { console.warn('VITE_ICE_SERVERS is not valid JSON: no relay'); }
+  return servers;
+}
+const PEER_OPTS = { config: { iceServers: iceServers() } };
+export const HAS_RELAY = PEER_OPTS.config.iceServers.some((s) => [].concat(s.urls).some((u) => /^turns?:/.test(u)));
+
 export function makeRoomCode() {
   let s = '';
   for (let i = 0; i < 5; i++) s += ALPHABET[Math.floor(Math.random() * ALPHABET.length)];
@@ -35,7 +50,7 @@ export class Net {
     this.code = code.toUpperCase();
     this.isHost = true;
     this._setStatus('connecting');
-    const peer = this.peer = new Peer(PREFIX + this.code);
+    const peer = this.peer = new Peer(PREFIX + this.code, PEER_OPTS);
     peer.on('open', (id) => { this.id = id; this._setStatus('online'); });
     peer.on('connection', (c) => this._wire(c));
     peer.on('error', (e) => {
@@ -50,12 +65,13 @@ export class Net {
     this.code = code.trim().toUpperCase();
     this.isHost = false;
     this._setStatus('connecting');
-    const peer = this.peer = new Peer();
+    const peer = this.peer = new Peer(PEER_OPTS);
     peer.on('open', (id) => {
       this.id = id;
       const c = peer.connect(PREFIX + this.code, { reliable: true });
       this._wire(c);
-      setTimeout(() => { if (this.peer === peer && this.status === 'connecting') this._setStatus('error', 'no room with that code'); }, 9000);
+      // the room exists (no 'peer-unavailable') but no route opened: a network in between is in the way
+      setTimeout(() => { if (this.peer === peer && this.status === 'connecting') this._setStatus('error', "found the room but couldn't reach the host: ask them to set up a relay"); }, 15000);
     });
     peer.on('error', (e) => {
       if (e.type === 'peer-unavailable') this._setStatus('error', 'no room with that code');

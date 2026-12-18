@@ -9,8 +9,12 @@ import { EnemyManager, MAX_PARTY, PARTY_SIZES, FACTIONS } from './enemy.js';
 import { ScreenBlood } from './screen-blood.js';
 import { Sparks } from './sparks.js';
 import { Multiplayer, TOUGHNESS, DUEL_REGEN } from './multiplayer.js';
+import { HAS_RELAY } from './net.js';
 
 const BASE = import.meta.env.BASE_URL;
+// The public build (GitHub Pages) is join-only: a black screen and a code box. No solo play, no hosting: someone
+// running the full game (localhost) has to host a room before anyone can get in.
+const JOIN_ONLY = import.meta.env.VITE_JOIN_ONLY === '1';
 
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -42,6 +46,7 @@ const saved = (k, d) => localStorage.getItem('combat.' + k) ?? d;
 enemies.mode = saved('mode', 'fight') === 'war' ? 'war' : 'fight';
 enemies.playerSide = ['red', 'blue', 'spectate'].includes(saved('side', 'spectate')) ? saved('side', 'spectate') : 'spectate';
 for (const f of ['red', 'blue']) enemies.factionSize[f] = THREE.MathUtils.clamp(parseInt(saved(f, '6'), 10) || 6, 1, MAX_PARTY);
+if (JOIN_ONLY) { enemies.puppet = true; enemies.mode = 'fight'; } // nothing of your own: only the host's game
 await enemies.init();
 arrows.enemies = enemies;
 arrows.player = player;
@@ -104,6 +109,31 @@ netEl.netCopy.addEventListener('click', (e) => {
   e.stopPropagation();
   navigator.clipboard?.writeText(mp.shareLink()).then(() => { netEl.netCopy.textContent = 'COPIED'; setTimeout(() => { netEl.netCopy.textContent = 'COPY INVITE LINK'; }, 1500); });
 });
+// ---------- the join gate (join-only build) ----------
+const gateEl = { code: document.getElementById('gateCode'), name: document.getElementById('gateName'), join: document.getElementById('gateJoin'), note: document.getElementById('gateNote') };
+const gated = () => JOIN_ONLY && !(mp.active && mp.joinedGame); // in only once the host's game has reached us
+function updateGate() {
+  if (!JOIN_ONLY) return;
+  const on = gated();
+  document.body.classList.toggle('gated', on);
+  if (on && document.pointerLockElement) document.exitPointerLock();
+  const st = mp.net.status;
+  gateEl.note.textContent = st === 'connecting' ? `joining ${mp.net.code}…`
+    : st === 'online' ? 'waiting for the host…'
+    : st === 'error' ? mp.net.error
+    : '';
+}
+const gateJoin = () => {
+  const c = gateEl.code.value.trim();
+  if (c.length < 4) { gateEl.note.textContent = 'enter the code from the host'; return; }
+  mp.setName(gateEl.name.value); gateEl.name.value = mp.name;
+  mp.join(c);
+  updateGate();
+};
+if (JOIN_ONLY) {
+  gateEl.join.addEventListener('click', gateJoin);
+  for (const el of [gateEl.code, gateEl.name]) el.addEventListener('keydown', (e) => { if (e.key === 'Enter') gateJoin(); });
+}
 const savedMode = () => (saved('mode', 'fight') === 'war' ? 'war' : 'fight');
 const canSetUp = () => !mp.isClient; // solo, or the host
 // Into / out of a room. Leaving (or losing the host) puts you back in your own game.
@@ -112,10 +142,12 @@ mp.onChange = () => {
   if (mp.active !== wasOnline) {
     wasOnline = mp.active;
     if (!mp.active) {
-      if (enemies.puppet || enemies.mode === 'pvp') { enemies.puppet = false; enemies.mode = savedMode(); applyMode(); }
+      if (JOIN_ONLY) { enemies.mode = 'fight'; applyMode(); } // the host is gone: clear the field, back to the gate
+      else if (enemies.puppet || enemies.mode === 'pvp') { enemies.puppet = false; enemies.mode = savedMode(); applyMode(); }
     } else if (mp.isClient) enemies.puppet = true; // the host's meta sets the mode and starts us off
   }
   renderParty();
+  updateGate();
 };
 // The host's rules arrived (clients). reset: the host started over (or we just joined).
 mp.onRules = (rules, reset) => {
@@ -124,6 +156,7 @@ mp.onRules = (rules, reset) => {
   enemies.mode = rules.mode;
   if (reset || changed) applyMode();
   renderParty();
+  updateGate();
 };
 // The host changed the game: start everyone over.
 function hostRestart() { applyMode(); mp.publishRules(true); }
@@ -168,7 +201,7 @@ function renderParty() {
   const st = mp.net.status, inRoom = st === 'online' || st === 'connecting', host = mp.isHost && st === 'online', client = mp.isClient;
   const show = (el, on) => { el.style.display = on ? '' : 'none'; };
   const $ = (q) => partyEl.querySelector(q);
-  show(netEl.netHost, !inRoom); show(netEl.netCode, !inRoom); show(netEl.netJoin, !inRoom);
+  show(netEl.netHost, !inRoom && !JOIN_ONLY); show(netEl.netCode, !inRoom && !JOIN_ONLY); show(netEl.netJoin, !inRoom && !JOIN_ONLY);
   show(netEl.netCopy, st === 'online'); show(netEl.netLeave, inRoom);
   netEl.netLeave.textContent = st === 'connecting' ? 'CANCEL' : 'LEAVE';
   const R = mp.rules;
@@ -176,6 +209,7 @@ function renderParty() {
   netNote.textContent = st === 'connecting' ? (mp.net.isHost ? 'opening a room…' : `joining ${mp.net.code}…`)
     : st === 'error' ? `couldn't connect: ${mp.net.error}`
     : st === 'online' ? `ROOM ${mp.net.code} · ${mp.playerCount === 1 ? 'just you so far: send the invite link' : `${mp.playerCount} fighters`}`
+      + (host && !HAS_RELAY ? ' · no relay set up: friends on some networks can\'t get in' : '')
       + (client ? ` · the host runs the game: ${{ fight: 'CO-OP VS AI', war: 'FACTION WAR', pvp: 'DUEL' }[enemies.mode]} · ${ruleText}` : '')
     : 'HOST your current game (anyone can join it), or JOIN with a code';
   // only the host (or you, alone) sets the game up; everyone picks their own side in a war
@@ -537,6 +571,12 @@ if (enemies.mode === 'war') applyMode();
 renderParty();
 // an invite link: ?room=CODE joins straight away
 const inviteCode = new URLSearchParams(location.search).get('room');
+if (JOIN_ONLY) {
+  gateEl.code.value = inviteCode?.toUpperCase() ?? '';
+  gateEl.name.value = mp.name;
+  updateGate();
+  if (!inviteCode) gateEl.code.focus();
+}
 if (inviteCode) { netEl.netCode.value = inviteCode.toUpperCase(); mp.join(inviteCode); }
 
 addEventListener('resize', () => {
@@ -554,6 +594,7 @@ function frame() {
   const realDt = Math.min(clock.getDelta(), 1 / 20);
   // the escape menu pauses the fight
   mp.update(realDt); // the network (and everyone else) doesn't stop for your menu
+  if (gated()) { input.endFrame(); return; } // join-only, not in a host's game: nothing to show
   // Online the fight doesn't pause: with the menu open your fighter just stands there (no input reaches it).
   const online = mp.active, menuOpen = !input.locked && !window.game?.runUnlocked;
   const ctl = menuOpen ? IDLE_INPUT : input;
@@ -593,7 +634,7 @@ function frame() {
 frame();
 
 // Handy for debugging in the console. testHit simulates an incoming attack from in front. runUnlocked = true keeps the game running without pointer lock.
-window.game = {
+if (!JOIN_ONLY) window.game = {
   THREE, scene, camera, player, world, cam, arrows, renderer, input, audio, enemies, mp,
   testHit: (type = 'slash', damage = 20) => player.receiveAttack({ type, damage, from: player.position.clone().add(player.forwardVec().multiplyScalar(1.5)) }),
 };

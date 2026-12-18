@@ -3,3 +3,7 @@ dist/
 .DS_Store
 # failed Google Drive downloads (2 KB HTML error pages, not models) — real models are in public/models/
 assets/quaternius-modular-weapons/
+
+# local secrets (relay credentials)
+.env.local
+*.local

@@ -25,6 +25,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+        env:
+          VITE_JOIN_ONLY: '1' # the public site only joins rooms; play / host from localhost
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist

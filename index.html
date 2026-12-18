@@ -90,10 +90,29 @@
     .slot span { font-size: 10px; opacity: .7; }
     .slot.active { border-color: rgba(255,240,200,.9); color: #fff; background: rgba(40,30,10,.45); }
     #loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: #aaa; z-index: 20; background: #000; letter-spacing: .3em; font-size: 12px; }
+    /* Join-only build (GitHub Pages): nothing but a code box until a host lets you in. */
+    #gate { position: fixed; inset: 0; z-index: 30; background: #000; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 14px; color: #e8e2d4; }
+    body.gated #gate { display: flex; }
+    body.gated #overlay, body.gated #tally, body.gated #slots, body.gated #crosshair, body.gated #banner { display: none; }
+    #gate .grow { display: flex; gap: 6px; }
+    #gate input { height: 34px; padding: 0 10px; font: inherit; font-size: 14px; letter-spacing: .25em; color: #f2ece0; text-transform: uppercase; text-align: center;
+      background: #0b0b0b; border: 1px solid rgba(255,255,255,.18); outline: none; }
+    #gate input:focus { border-color: rgba(255,240,200,.6); }
+    #gate #gateCode { width: 110px; }
+    #gate #gateName { width: 160px; font-size: 11px; letter-spacing: .15em; }
+    #gate button { height: 36px; padding: 0 16px; font: inherit; font-size: 12px; letter-spacing: .3em; color: rgba(232,226,212,.85); cursor: pointer;
+      background: #0b0b0b; border: 1px solid rgba(255,255,255,.18); }
+    #gate button:hover { border-color: rgba(255,240,200,.6); color: #fff; }
+    #gate .gnote { font-size: 11px; letter-spacing: .2em; color: rgba(232,226,212,.5); min-height: 14px; }
   </style>
 </head>
 <body>
   <div id="loading">LOADING</div>
+  <div id="gate" data-ui>
+    <div class="grow"><input id="gateCode" maxlength="5" placeholder="CODE" spellcheck="false" autocomplete="off"><button id="gateJoin">JOIN</button></div>
+    <input id="gateName" maxlength="16" placeholder="NAME" spellcheck="false" autocomplete="off">
+    <div class="gnote" id="gateNote"></div>
+  </div>
   <div id="overlay">
     <h1>Combat Test</h1>
     <div class="panels">

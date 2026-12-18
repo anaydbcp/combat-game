@@ -19,6 +19,8 @@ import { createSword, createSpear, createHammer, createBow } from './weapons.js'
 import { Enemy, capsulesSegmentHit, capsuleHitInfo, bloodBurst } from './enemy.js';
 import { Net } from './net.js';
 
+const PUBLIC_URL = import.meta.env.VITE_PUBLIC_URL || 'https://anaydbcp.github.io/combat-game/'; // where friends join from
+
 // How much of a hit's damage lands when one PLAYER hits another (the host picks). Enemies always hit for real.
 export const TOUGHNESS = { NORMAL: 1, TOUGH: 0.45, 'VERY TOUGH': 0.22 };
 export const PVP_BLEED = 0.3;   // x bleeding from player-on-player wounds (with any toughness but NORMAL)
@@ -508,7 +510,7 @@ export class Multiplayer {
     this.name = (n || '').trim().slice(0, 16).toUpperCase() || 'FIGHTER';
     localStorage.setItem('combat.name', this.name);
   }
-  host(rules) { this.rules = { ...this.rules, ...rules }; this.net.host(); }
+  host(rules) { if (import.meta.env.VITE_JOIN_ONLY === '1') return; this.rules = { ...this.rules, ...rules }; this.net.host(); }
   join(code) { this.joinedGame = false; this.net.join(code); }
   leave() { this.net.leave(); this.clearRemote(); this.kills = 0; this.deaths = 0; this.meta = null; this.joinedGame = false; }
   clearRemote() {
@@ -528,7 +530,9 @@ export class Multiplayer {
     for (const L of [this.enemies.extraTargets, this.enemies.extraFoes]) { const i = L.indexOf(o); if (i >= 0) L.splice(i, 1); }
   }
   shareLink() {
-    const u = new URL(location.href);
+    // hosting from your own machine: the link has to point at the public site, not at localhost
+    const local = /^(localhost|127\.|\[::1\]|0\.0\.0\.0|192\.168\.|10\.)/.test(location.hostname) || location.hostname.endsWith('.local');
+    const u = new URL(local ? PUBLIC_URL : location.href);
     u.search = ''; u.hash = '';
     u.searchParams.set('room', this.net.code);
     return u.toString();
