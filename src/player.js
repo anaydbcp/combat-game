@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 import { bloodBurst } from './enemy.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { createSword, createBow, createArrowMesh, setSwordGlint, SOCKETS, createSpear, SPEAR_TIP, createHammer, HAMMER_HEAD, HAMMER_FACE } from './weapons.js';
+import { createSword, createBow, createArrowMesh, setSwordGlint, SOCKETS, createSpear, SPEAR_TIP, createHammer, HAMMER_HEAD, HAMMER_FACE, setWeaponXray } from './weapons.js';
 import { HAMMER_GUARD, SWING, DIVE, DIVE_HOLD, DIVE_HIT, DIVE_RADIUS, HURL, HURL_RELEASE, PICKUP, PICKUP_GRAB, hammerRecover, LooseHammer } from './hammer.js';
 import { SPEAR_GUARD, POKE, THROW, THROW_RELEASE, spearRecover, LooseSpear, spearQuat } from './spear.js';
 import { worldPos, worldQuat, rotateBoneWorld, twoBoneIK, armLength, curlFingers, segmentDistance, gripHandle, fistCenter, LEG_HINGE } from './ik.js';
@@ -11,6 +11,7 @@ import { createBandage } from './bandage.js';
 import { GUARD, SLASHES, STAB, STAB_CHAMBER, BLOCK, samplePose, keysFrom, clonePose, lerpPose } from './moves.js';
 import { PlayerBody, PLAYER_HIT } from './player-body.js';
 import { Ragdoll } from './ragdoll.js';
+import { CorpseFade } from './gibs.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
 const _wallRay = new THREE.Raycaster();
@@ -21,7 +22,9 @@ const TARGET_HEIGHT = 1.78; // metres
 const JOG_SPEED = 4.0;
 const SPRINT_SPEED = 6.6;
 const AIM_WALK_SPEED = 1.7;
-const GUARD_WALK_SPEED = 1.5;   // while charging a stab / blocking
+const GUARD_WALK_SPEED = 1.5;
+const LOCK_WALK_SPEED = 2.5;    // locked on (Q): circling the target, facing it (Shift breaks into a free run)
+const LOCK_FACE_STATES = new Set(['slash', 'stab', 'stabCharge', 'block', 'spearPoke', 'spearThrow', 'hammerSwing', 'hammerThrow', 'hammerDive']);   // while charging a stab / blocking
 const WALK_ANIM_SPEED = 1.35;   // speed the Walk clip looks right at, timeScale 1
 const RUN_ANIM_SPEED = 4.6;     // speed the Run clip looks right at, timeScale 1
 
@@ -159,7 +162,7 @@ export class Player {
     this.stateTime = 0;
     this.weapon = 'sword';
     this.blood = MAX_BLOOD;
-    // online PvP makes everyone much tougher (multiplayer.js PVP); 1 = normal
+    // toughness: x damage / bleeding from every blow (multiplayer.js applyToughness); 1 = normal
     this.damageScale = 1;
     this.bleedScale = 1;
     this.regenScale = 1;
@@ -371,6 +374,27 @@ export class Player {
     this.pendingWeapon = null;
     if (mode === 'cancel') { this.melee = null; this.queued = null; this.setState('move'); }
     this.equip(w);
+  }
+
+  // The nearest of your lost weapons you could take back right now.
+  get pickupTarget() {
+    const c = [];
+    if (this.retrievable) c.push(['sword', this.swordGripWorld().setY(this.position.y).distanceTo(this.position)]);
+    if (this.spearRetrievable) c.push(['spear', this.spearOut.distanceTo(this.position)]);
+    if (this.hammerRetrievable) c.push(['hammer', this.hammerOut.distanceTo(this.position)]);
+    if (!c.length) return null;
+    // the one already in hand first, then the closest
+    return c.sort((a, b) => (a[0] === this.weapon ? -1 : b[0] === this.weapon ? 1 : a[1] - b[1]))[0][0];
+  }
+
+  // F: take back a lost weapon whatever you're holding (it's in your hands afterwards).
+  pickUp(w) {
+    this.pendingWeapon = null;
+    if (w !== this.weapon) this.equip(w);
+    if (this.weapon !== w) return;
+    if (w === 'sword') this.retrieveSword();
+    else if (w === 'spear') this.startSpearPull();
+    else this.startHammerPick();
   }
 
   // ---------- state entries ----------
@@ -709,21 +733,29 @@ export class Player {
     this.model.quaternion.copy(tp.base).premultiply(new THREE.Quaternion().setFromAxisAngle(tp.axis, tp.a));
   }
 
-  respawn() {
-    if (this.hammerOut) { // it stays where it landed; you come back with another
+  // fresh: a new game / mode (you start with a full kit). Otherwise (coming back after dying) a spear or hammer
+  // you'd lost stays where it is (in a wall, through someone, on the ground) and you have to go and get it.
+  respawn({ fresh = false } = {}) {
+    if (this.hammerOut && fresh) {
+      setWeaponXray(this.hammer, false);
       this.hammerOut = null;
       this.hammer = createHammer();
       this.scene.add(this.hammer);
     }
-    if (this.spearOut) { // the old one stays where it is (in a wall, through someone); you come back with a fresh one
-      this.spearOut.abandon();
-      this.spearOut = null;
-      this.spear = createSpear();
-      this.scene.add(this.spear);
+    if (this.spearOut) {
+      if (fresh) {
+        setWeaponXray(this.spear, false);
+        this.spearOut.abandon();
+        this.spearOut = null;
+        this.spear = createSpear();
+        this.scene.add(this.spear);
+      } else this.spearOut.held = false; // you had hold of it when you went down: let go
     }
+    this.spull = null;
     if (this.topple) { this.model.quaternion.copy(this.topple.base); this.topple = null; }
     this.rag?.stop();
     if (this.gibbed) { this.gibbed = false; this.model.visible = true; } // blown apart last time: whole again
+    if (this.corpse) { this.corpse.reset(); this.corpse = null; this.model.visible = true; } // sunk away last time: back (model offset: clearSwordsOnRespawn)
     this.down = null;
     this.bandage = null; this.patchedUp = false; this.kneelW = 0;
     this.blood = MAX_BLOOD;
@@ -802,6 +834,7 @@ export class Player {
           this.vy = JUMP_SPEED; this.airborne = true;
           this.emit('jump');
         }
+        if (input.wasPressed('KeyF') && this.pickupTarget && !this.airborne) { this.pickUp(this.pickupTarget); break; }
         if (this.weapon === 'hammer') {
           if (this.hammerOut) {
             if (input.lmbPressed && this.hammerRetrievable) { this.startHammerPick(); break; }
@@ -822,7 +855,8 @@ export class Player {
           if (sword && input.lmbPressed) { this.startSlash(move); break; }
         }
         if (this.weapon === 'bow') this.updateBow(dt, input, ctx);
-        const speed = this.aiming ? AIM_WALK_SPEED : sprint ? SPRINT_SPEED : JOG_SPEED;
+        const speed = this.aiming ? AIM_WALK_SPEED : sprint ? SPRINT_SPEED : this.lockYaw != null ? LOCK_WALK_SPEED : JOG_SPEED;
+        this.lockStrafe = this.lockYaw != null && !sprint && !this.airborne;
         if (hasMove) desired.copy(move).multiplyScalar(speed);
         accel = this.airborne ? AIR_ACCEL : this.aiming ? 8 : 9;
         break;
@@ -1146,6 +1180,7 @@ export class Player {
       case 'dead': {
         accel = 5;
         if (this.topple) this.updateTopple(dt);
+        this.updateCorpse(dt);
         if (this.stateTime > 4 && this.canRespawn?.() !== false) this.respawn(); // a faction war is fought to the end: no coming back
         break;
       }
@@ -1157,16 +1192,32 @@ export class Player {
     if (this.state !== 'roll') this.vel.lerp(desired, 1 - Math.exp(-accel * dt));
     this.spearOut?.update(dt);
     this.hammerOut?.update(dt);
+    // thrown out of the courtyard: it comes back to your hand (no fetching it from beyond the walls)
+    if (this.spearOut && !this.spearOut.held && !this.spull && world.outside?.(this.spearOut.pose().grip)) {
+      const S = this.spearOut;
+      if (S.victims?.length || S.socket) S.releaseAll(S.pose().dir.clone().negate());
+      S.gone = true;
+      setWeaponXray(this.spear, false);
+      this.spearOut = null;
+      this.emit('weaponBack');
+    }
+    if (this.hammerOut && world.outside?.(this.hammerOut.grip(new THREE.Vector3()))) {
+      this.hammerOut.gone = true;
+      setWeaponXray(this.hammer, false);
+      this.hammerOut = null;
+      this.emit('weaponBack');
+    }
     const H = this.hammerOut;
-    this.hammerRetrievable = this.weapon === 'hammer' && !!H && H.mode === 'ground' && this.state === 'move' && !this.impaledBy
+    // reachable whatever's in your hand (F takes it; LMB too with that weapon out)
+    this.hammerRetrievable = !!H && H.mode === 'ground' && this.state === 'move' && !this.impaledBy
       && H.distanceTo(this.position) < HAMMER_REACH;
     this.hammerAwayText = !H ? '' : H.mode === 'flight' ? '' : 'YOUR HAMMER IS ON THE GROUND';
     const S = this.spearOut;
-    this.spearRetrievable = this.weapon === 'spear' && !!S && !S.held && !S.abandoned && S.mode !== 'flight' && this.state === 'move' && !this.impaledBy
+    this.spearRetrievable = !!S && !S.held && !S.abandoned && S.mode !== 'flight' && this.state === 'move' && !this.impaledBy
       && S.distanceTo(this.position) < SPEAR_REACH && S.pose().grip.y - this.position.y < 2.1;
     this.spearAwayText = !S ? '' : S.mode === 'flight' ? '' : S.mode === 'body' ? 'YOUR SPEAR IS STUCK IN THEM'
       : S.mode === 'ground' ? (S.lying ? 'YOUR SPEAR IS ON THE GROUND' : 'YOUR SPEAR IS IN THE GROUND') : 'YOUR SPEAR IS STUCK IN THE WALL';
-    this.retrievable = this.weapon === 'sword' && this.swordAway && this.state === 'move' && !this.impaledBy && this.swordGripWorld().distanceTo(this.position.clone().setY(this.swordGripWorld().y)) < RETRIEVE_RANGE;
+    this.retrievable = this.swordAway && this.state === 'move' && !this.impaledBy && this.swordGripWorld().distanceTo(this.position.clone().setY(this.swordGripWorld().y)) < RETRIEVE_RANGE;
 
     this.updateFacing(dt, hasMove, cam);
     this.root.rotation.y = this.facing;
@@ -1187,8 +1238,7 @@ export class Player {
           this.position.x += dx * push; this.position.z += dz * push;
         }
       }
-      const r = Math.hypot(this.position.x, this.position.z);
-      if (r > 185) { this.position.x *= 185 / r; this.position.z *= 185 / r; }
+      world.confine?.(this.position); // the courtyard walls
       const ground = world.heightAt(this.position.x, this.position.z);
       if (this.airborne) {
         this.vy -= GRAVITY * dt;
@@ -1240,9 +1290,13 @@ export class Player {
   }
 
   updateFacing(dt, hasMove, cam) {
+    // locked on (Q): attacks go at the target, whichever way you were moving
+    if (this.lockYaw != null && LOCK_FACE_STATES.has(this.state)) this.targetFacing = this.lockYaw;
     if (this.state === 'move') {
       if (this.aiming) {
         this.facing += angleDelta(this.facing, cam.yaw) * Math.min(1, dt * 16);
+      } else if (this.lockYaw != null && this.lockStrafe) {
+        this.facing += angleDelta(this.facing, this.lockYaw) * Math.min(1, dt * 12);
       } else if (this.vel.lengthSq() > 0.2 && hasMove) {
         const target = Math.atan2(this.vel.x, this.vel.z);
         const turnRate = this.vel.length() > JOG_SPEED + 0.5 ? 7 : 12;
@@ -1285,7 +1339,7 @@ export class Player {
       let name = idle, ts = 1;
       if (this.airborne) return ['Run', 0.15];
       if (speed > 0.3) {
-        if (this.aiming || speed < 2.6) {
+        if (this.aiming || speed < 2.6 || (this.lockStrafe && speed < 3)) {
           name = 'Walk';
           ts = speed / WALK_ANIM_SPEED;
           if (this.vel.dot(this.forwardVec()) < -0.3 * speed) ts = -ts; // backpedal
@@ -1439,7 +1493,7 @@ export class Player {
     if (this.blocking && facing) {
       const res = this.receiveAttack({ type: 'blunt', power: 1, from, hit, dir, attacker, blockable: true });
       if (res === 'guardBroken') {
-        this.blood = Math.max(0, this.blood - THROWN_HAMMER_GUARD);
+        this.blood = Math.max(0, this.blood - THROWN_HAMMER_GUARD * this.damageScale);
         if (this.blood <= 0) this.die();
       }
       return res;
@@ -1479,8 +1533,33 @@ export class Player {
     return true;
   }
 
+  // Dead and not coming back yet (a war fought to the end, an online server without respawns): the body lies there
+  // a while, then sinks into the ground and fades out (gibs.js CorpseFade), so nothing is left lying about. Called
+  // from update() while dead, and from main.js while you watch as a spectator (update() doesn't run then).
+  updateCorpse(dt) {
+    if (this.state !== 'dead' || this.gibbed || !this.model) return;
+    const c = (this.corpse ??= new CorpseFade());
+    if (c.done) return;
+    const before = c.depth;
+    c.step(dt, this.root);
+    const dy = c.depth - before;
+    const R = this.rag;
+    if (R?.active && !R.recover) {
+      // the ragdoll places the bones in the world: it's the ragdoll that goes down (kept still while it does)
+      R.asleep = true;
+      for (const v of R.p) v.y -= dy;
+      for (const v of R.o) v.y -= dy;
+      if (this.ghost) R._write(); // (otherwise rag.update writes it this frame)
+    } else if (this.modelBase) this.model.position.y = this.modelBase.pos.y - c.depth / (this.root.scale.y || 1); // (no ragdoll: the model goes down; applyKneelPose keeps it there)
+    if (this.impaledBy && this.ghost) this.impaledBy.mesh.position.y -= dy; // a blade through you goes down with you
+    if (c.done) {
+      this.model.visible = false;
+      if (this.impaledBy) this.impaledBy.mesh.visible = false;
+    }
+  }
+
   // Smashed flat while on your knees or on the ground: blown apart like they are (gibs.js). The body is gone until
-  // you respawn (the pieces stay).
+  // you respawn (the pieces lie there a while, then sink away: gibs.js).
   explode(dir = new THREE.Vector3(0, -1, 0), power = 1, gibs = this.gibs) {
     if (this.gibbed || !this.model) return;
     const host = {
@@ -1730,6 +1809,11 @@ export class Player {
     this.bow.group.visible = bowActive;
     this.spear.visible = (this.weapon === 'spear' && !this.impaledBy) || !!this.spearOut;
     this.hammer.visible = (this.weapon === 'hammer' && !this.impaledBy) || !!this.hammerOut;
+    // a lost weapon glows through everything so you can find it
+    const t = performance.now() / 1000;
+    setWeaponXray(this.sword, this.swordAway, t);
+    setWeaponXray(this.spear, !!this.spearOut && !this.spearOut.held && this.spearOut.mode !== 'flight', t);
+    setWeaponXray(this.hammer, !!this.hammerOut && this.hammerOut.mode !== 'flight', t);
     if (this.gibbed) { // blown apart: nothing left to hold anything (what was in hand flew off as a piece)
       if (!this.swordAway) this.sword.visible = false;
       if (!this.spearOut) this.spear.visible = false;
@@ -2750,7 +2834,7 @@ export class Player {
     const want = this.state === 'bandage' && this.bandage?.phase !== 'rise' ? 1 : 0;
     this.kneelW = (this.kneelW ?? 0) + (want - (this.kneelW ?? 0)) * (1 - Math.exp(-dt * (want ? 6 : 5)));
     const k = this.kneelW;
-    if (this.modelBase) this.model.position.y = this.modelBase.pos.y - KNEEL_DROP * smooth(k, 0, 1) / (this.root.scale.y || 1);
+    if (this.modelBase) this.model.position.y = this.modelBase.pos.y - (KNEEL_DROP * smooth(k, 0, 1) + (this.corpse?.depth ?? 0)) / (this.root.scale.y || 1); // (+ a body sinking away)
     if (k < 0.002) return;
     this.model.updateMatrixWorld(true);
     const m = this.model, bone = (n) => m.getObjectByName(n);

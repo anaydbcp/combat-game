@@ -1,6 +1,8 @@
 // Orbiting third-person camera with an over-the-shoulder aim mode.
 import * as THREE from 'three';
 
+const angleDelta = (a, b) => Math.atan2(Math.sin(b - a), Math.cos(b - a));
+
 export class ThirdPersonCamera {
   constructor(camera) {
     this.camera = camera;
@@ -14,6 +16,9 @@ export class ThirdPersonCamera {
     this.pivot = new THREE.Vector3();
     this.smoothedPivot = new THREE.Vector3();
     this.initialized = false;
+    this.lockAt = null;      // a point (an enemy's chest) the camera keeps framed while locked on (Q)
+    this.lockOffYaw = 0;     // while aiming locked on, the mouse nudges the aim off the target
+    this.lockOffPitch = 0;
   }
 
   // Unit vector the camera looks along.
@@ -26,8 +31,27 @@ export class ThirdPersonCamera {
   flatRight(out = new THREE.Vector3()) { return out.set(-Math.cos(this.yaw), 0, Math.sin(this.yaw)); }
 
   update(dt, input, target, aiming, heightAt) {
-    this.yaw -= input.mouseDX * this.sensitivity * (aiming ? 0.6 : 1);
-    this.pitch -= input.mouseDY * this.sensitivity * (aiming ? 0.6 : 1);
+    if (this.lockAt && this.initialized) {
+      // locked on: the camera turns to keep the target framed (the mouse only fine-tunes a bow / throw aim)
+      if (aiming) {
+        this.lockOffYaw = THREE.MathUtils.clamp(this.lockOffYaw - input.mouseDX * this.sensitivity * 0.6, -0.35, 0.35);
+        this.lockOffPitch = THREE.MathUtils.clamp(this.lockOffPitch - input.mouseDY * this.sensitivity * 0.6, -0.3, 0.4);
+      } else {
+        const d = Math.exp(-dt * 6);
+        this.lockOffYaw *= d; this.lockOffPitch *= d;
+      }
+      const eye = this.smoothedPivot.clone().addScaledVector(this.flatRight(), this.shoulder);
+      const to = this.lockAt.clone().sub(eye);
+      const h = Math.hypot(to.x, to.z);
+      const k = 1 - Math.exp(-dt * 9);
+      if (h > 0.8) this.yaw += angleDelta(this.yaw, Math.atan2(to.x, to.z) + this.lockOffYaw) * k;
+      const wantPitch = THREE.MathUtils.clamp(Math.atan2(to.y, Math.max(h, 1.5)) - 0.06, -0.75, 0.35) + this.lockOffPitch;
+      this.pitch += (wantPitch - this.pitch) * k;
+    } else {
+      this.lockOffYaw = this.lockOffPitch = 0;
+      this.yaw -= input.mouseDX * this.sensitivity * (aiming ? 0.6 : 1);
+      this.pitch -= input.mouseDY * this.sensitivity * (aiming ? 0.6 : 1);
+    }
     this.pitch = THREE.MathUtils.clamp(this.pitch, -1.1, 0.75);
 
     const k = 1 - Math.exp(-dt * 10);

@@ -29,6 +29,7 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.05, 6000);
 const input = new Input(renderer.domElement);
 const world = createWorld(scene, renderer);
+await world.ready; // the courtyard's models (before the gore system picks up the floors blood paints onto)
 const player = new Player(scene);
 const cam = new ThirdPersonCamera(camera);
 const arrows = new ArrowSystem(scene, world);
@@ -45,6 +46,8 @@ const saved = (k, d) => localStorage.getItem('combat.' + k) ?? d;
 enemies.mode = saved('mode', 'fight') === 'war' ? 'war' : 'fight';
 enemies.playerSide = ['red', 'blue', 'spectate'].includes(saved('side', 'spectate')) ? saved('side', 'spectate') : 'spectate';
 for (const f of ['red', 'blue']) enemies.factionSize[f] = THREE.MathUtils.clamp(parseInt(saved(f, '6'), 10) || 6, 1, MAX_PARTY);
+// how smart they are: each war side, and the enemies in a normal fight (same weapons, damage and health either way)
+for (const k of ['red', 'blue', 'fight']) enemies.skill[k] = saved('skill.' + k, 'weak') === 'strong' ? 'strong' : 'weak';
 if (JOIN_ONLY) { enemies.puppet = true; enemies.mode = 'fight'; } // nothing of your own: only the host's game
 await enemies.init();
 arrows.enemies = enemies;
@@ -81,11 +84,22 @@ partyEl.innerHTML = `
   <div class="row" id="modeRow"><div class="plabel">MODE</div>
     <div class="opts" id="modeOpts"><button data-mode="fight">FIGHT THEM</button><button data-mode="war">FACTION WAR</button><button data-mode="pvp">DUEL</button></div></div>
   <div class="row" id="fightOpts"><div class="plabel">ENEMIES</div><div class="opts" id="partyOpts"></div></div>
+  <div class="row" id="fightSkill"><div class="plabel"></div><div class="opts skillOpts" data-skill="fight"><button data-sk="weak">WEAK AI</button><button data-sk="strong">STRONG AI</button></div></div>
   <div id="warOpts">
-    <div class="row"><div class="plabel" style="color:${FACTIONS.red.css}">RED</div><div class="opts" id="redOpts"></div></div>
-    <div class="row"><div class="plabel" style="color:${FACTIONS.blue.css}">BLUE</div><div class="opts" id="blueOpts"></div></div>
-    <div class="row"><div class="plabel">YOU</div>
-      <div class="opts" id="sideOpts"><button data-side="spectate">SPECTATE</button><button data-side="red">JOIN RED</button><button data-side="blue">JOIN BLUE</button></div></div>
+    <div class="warStatus" id="warStatus"></div>
+    <div class="armies">
+      ${['red', 'blue'].map((f) => `
+      <div class="army" style="--fc:${FACTIONS[f].css}">
+        <div class="ahead">${f.toUpperCase()}<span class="acount" id="${f}Count"></span></div>
+        <div class="alabel">SOLDIERS</div><div class="opts" id="${f}Opts"></div>
+        <div class="alabel">AI</div>
+        <div class="opts skillOpts" data-skill="${f}"><button data-sk="weak">WEAK</button><button data-sk="strong">STRONG</button></div>
+        <div class="alabel">PLAYERS</div><div class="roster" id="${f}Roster"></div>
+        <button class="joinSide" data-side="${f}">JOIN ${f.toUpperCase()}</button>
+      </div>`).join('<div class="vs">VS</div>')}
+    </div>
+    <div class="watchRow"><button data-side="spectate">WATCH THE BATTLE</button><span class="roster" id="watchRoster"></span></div>
+    <button id="launchWar">LAUNCH FACTION WAR</button>
   </div>
   <div class="row" id="rulesRow"><div class="plabel">RULES</div>
     <div class="opts" id="ruleOpts"><button data-rule="friendlyFire"></button><button data-rule="respawn"></button><button data-rule="toughness"></button></div></div>
@@ -97,7 +111,7 @@ netEl.nameIn.value = mp.name;
 netEl.nameIn.addEventListener('change', () => { mp.setName(netEl.nameIn.value); netEl.nameIn.value = mp.name; });
 netEl.netHost.addEventListener('click', (e) => {
   e.stopPropagation(); mp.setName(netEl.nameIn.value);
-  mp.host({ mode: enemies.mode, respawn: enemies.mode !== 'war' }); // the game you're in carries on, now with company
+  mp.host({ mode: enemies.mode, respawn: enemies.mode !== 'war', lobby: warSetup ? 'war' : null }); // the game you're in carries on, now with company
   renderParty();
 });
 const joinTyped = () => { const c = netEl.netCode.value.trim(); if (c.length >= 4) { mp.setName(netEl.nameIn.value); mp.join(c); renderParty(); } };
@@ -169,10 +183,28 @@ const chips = (el, value, onPick) => {
 };
 chips(partyEl.querySelector('#partyOpts'), () => enemies.partySize, (n) => { enemies.setPartySize(n); localStorage.setItem(PARTY_KEY, String(enemies.partySize)); });
 for (const f of ['red', 'blue']) chips(partyEl.querySelector(`#${f}Opts`), null, (n) => { enemies.setFactionSize(f, n); localStorage.setItem('combat.' + f, String(n)); });
+partyEl.querySelectorAll('.skillOpts [data-sk]').forEach((b) => b.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!canSetUp()) return;
+  const key = b.parentElement.dataset.skill;
+  enemies.setSkill(key, b.dataset.sk);
+  localStorage.setItem('combat.skill.' + key, enemies.skill[key]);
+  renderParty();
+}));
+// Picking FACTION WAR only opens the war setup (the current game carries on): sides, armies, then LAUNCH starts it.
+let warSetup = false;
+const setWarSetup = (on) => {
+  warSetup = on;
+  if (mp.active && mp.isHost && mp.rules.lobby !== (on ? 'war' : null)) { mp.rules.lobby = on ? 'war' : null; mp.publishRules(); } // so joiners pick sides too
+};
 partyEl.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', (e) => {
   e.stopPropagation();
   const mode = b.dataset.mode;
-  if (enemies.mode === mode || !canSetUp() || (mode === 'pvp' && !mp.active)) return;
+  if (!canSetUp() || (mode === 'pvp' && !mp.active)) return;
+  if (mode === 'war') { if (enemies.mode !== 'war') setWarSetup(true); renderParty(); return; }
+  if (enemies.mode === mode && !warSetup) return;
+  setWarSetup(false);
+  if (enemies.mode === mode) { renderParty(); return; } // just closing the war setup
   enemies.mode = mode;
   if (mode !== 'pvp') localStorage.setItem('combat.mode', mode);
   if (mp.active) { mp.rules.mode = mode; mp.rules.respawn = mode !== 'war'; } // a war is fought to the end (unless the host says)
@@ -182,18 +214,29 @@ partyEl.querySelectorAll('[data-side]').forEach((b) => b.addEventListener('click
   e.stopPropagation();
   if (enemies.playerSide === b.dataset.side) return;
   enemies.playerSide = b.dataset.side; localStorage.setItem('combat.side', enemies.playerSide);
-  if (mp.active) placeLocal(); // online: just you change sides, the battle goes on
-  else applyMode();
+  if (enemies.mode === 'war') placeLocal(); // mid-battle: just you change sides (fresh, at your side's end), the battle goes on
   renderParty();
 }));
+// LAUNCH: a new battle with the armies and sides as set (host or alone), straight into it.
+partyEl.querySelector('#launchWar').addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!canSetUp()) return;
+  warSetup = false;
+  enemies.mode = 'war'; localStorage.setItem('combat.mode', 'war');
+  if (mp.active) Object.assign(mp.rules, { mode: 'war', respawn: false, lobby: null }); // fought to the end (the host can turn respawns back on)
+  bannerBig.textContent = '';
+  hostRestart(); renderParty();
+  input.lock();
+});
 const TOUGH_ORDER = Object.keys(TOUGHNESS);
 partyEl.querySelectorAll('[data-rule]').forEach((b) => b.addEventListener('click', (e) => {
   e.stopPropagation();
-  if (!mp.isHost) return;
-  const R = mp.rules, k = b.dataset.rule;
-  if (k === 'toughness') R.toughness = TOUGH_ORDER[(TOUGH_ORDER.indexOf(R.toughness) + 1) % TOUGH_ORDER.length];
+  const R = mp.rules, k = b.dataset.rule, next = (t) => TOUGH_ORDER[(TOUGH_ORDER.indexOf(t) + 1) % TOUGH_ORDER.length];
+  if (!mp.active && mp.net.status !== 'connecting' && k === 'toughness') mp.setSoloToughness(next(mp.soloToughness)); // alone: yours
+  else if (!mp.isHost || !mp.active) return;
+  else if (k === 'toughness') R.toughness = next(R.toughness);
   else R[k] = !R[k];
-  mp.publishRules(); renderParty();
+  mp.applyToughness(); mp.publishRules(); renderParty();
 }));
 function renderParty() {
   const war = enemies.mode === 'war', pvp = enemies.mode === 'pvp';
@@ -204,7 +247,7 @@ function renderParty() {
   show(netEl.netCopy, st === 'online'); show(netEl.netLeave, inRoom);
   netEl.netLeave.textContent = st === 'connecting' ? 'CANCEL' : 'LEAVE';
   const R = mp.rules;
-  const ruleText = `${R.friendlyFire ? 'friendly fire on' : 'no friendly fire'} · ${R.respawn ? 'respawns' : 'no respawns'} · player hits ${R.toughness.toLowerCase()}`;
+  const ruleText = `${R.friendlyFire ? 'friendly fire on' : 'no friendly fire'} · ${R.respawn ? 'respawns' : 'no respawns'} · toughness ${R.toughness.toLowerCase()}`;
   netNote.textContent = st === 'connecting' ? (mp.net.isHost ? 'opening a room…' : `joining ${mp.net.code}…`)
     : st === 'error' ? `couldn't connect: ${mp.net.error}`
     : st === 'online' ? `ROOM ${mp.net.code} · ${mp.playerCount === 1 ? 'just you so far: send the invite link' : `${mp.playerCount} fighters`}`
@@ -212,31 +255,63 @@ function renderParty() {
     : 'HOST your current game (anyone can join it), or JOIN with a code';
   // only the host (or you, alone) sets the game up; everyone picks their own side in a war
   const locked = client || st === 'connecting';
-  for (const el of partyEl.querySelectorAll('#modeOpts, #partyOpts, #redOpts, #blueOpts')) el.classList.toggle('locked', locked);
+  for (const el of partyEl.querySelectorAll('#modeOpts, #partyOpts, #redOpts, #blueOpts, .skillOpts')) el.classList.toggle('locked', locked);
   show($('#modeRow'), !locked);
   show($('[data-mode="pvp"]'), mp.active);
   $('[data-mode="fight"]').textContent = mp.active ? 'CO-OP' : 'FIGHT THEM';
-  show($('#rulesRow'), host);
+  show($('#rulesRow'), host || !inRoom); // alone you set your own toughness; online the host sets the rules
+  show($('[data-rule="friendlyFire"]'), host); show($('[data-rule="respawn"]'), host);
   if (host) {
     $('[data-rule="friendlyFire"]').textContent = `FRIENDLY FIRE: ${R.friendlyFire ? 'ON' : 'OFF'}`;
     $('[data-rule="respawn"]').textContent = `RESPAWNS: ${R.respawn ? 'ON' : 'OFF'}`;
-    $('[data-rule="toughness"]').textContent = `PLAYER HITS: ${R.toughness}`;
   }
-  partyEl.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === enemies.mode));
+  $('[data-rule="toughness"]').textContent = `TOUGHNESS: ${mp.toughness}`;
+  const setup = !war && (client ? R.lobby === 'war' : warSetup); // setting a war up, not fought yet
+  partyEl.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === (warSetup ? 'war' : enemies.mode)));
   partyEl.querySelectorAll('[data-side]').forEach((b) => b.classList.toggle('on', b.dataset.side === enemies.playerSide));
-  show($('#fightOpts'), !war && !pvp && st !== 'connecting');
-  show($('#warOpts'), war && st !== 'connecting');
+  show($('#fightOpts'), !war && !setup && !pvp && st !== 'connecting');
+  for (const el of partyEl.querySelectorAll('.skillOpts')) {
+    if (el.dataset.skill === 'fight') show(el.parentElement, !war && !setup && !pvp && st !== 'connecting' && !client);
+    for (const b of el.children) b.classList.toggle('on', b.dataset.sk === enemies.skill[el.dataset.skill]);
+  }
+  show($('#warOpts'), (war || setup) && st !== 'connecting');
+  if (war || setup) renderWar(war, client);
   for (const b of partyEl.querySelectorAll('#partyOpts button')) b.classList.toggle('on', +b.dataset.n === enemies.partySize);
   for (const f of ['red', 'blue']) for (const b of partyEl.querySelectorAll(`#${f}Opts button`)) b.classList.toggle('on', +b.dataset.n === enemies.factionSize[f]);
   const alive = client ? mp.meta?.alive ?? 0 : enemies.aliveCount;
   const noBack = !player.canRespawn();
   partyNote.textContent = pvp ? 'everyone against everyone · no AI'
+    : setup ? (client ? 'the host is setting up a faction war: pick your side' : 'pick sides and armies, then LAUNCH')
     : war
       ? (player.ghost ? `spectating: WASD fly · mouse look · Space up · C down · Shift faster${noBack ? ' · fought to the end, no respawns' : ''}`
         : `your side won't attack you (your blade still hurts them)${noBack ? ' · no respawns: fall and you watch' : ''}`)
     : alive > enemies.partySize ? `${alive} still standing · ${enemies.partySize} from the next wave`
     : enemies.partySize >= 4 ? 'a war party: a few fight you at once, the rest wait their turn' : '';
   overlay.querySelector('.go').textContent = player.ghost ? 'CLICK TO WATCH' : 'CLICK TO PLAY';
+}
+
+// The war setup: who's on each side (you, and everyone online), each army's size and brains, and the launch button.
+function renderWar(war, client) {
+  const $ = (q) => partyEl.querySelector(q);
+  const people = [{ name: mp.active ? mp.name : 'YOU', side: enemies.playerSide, you: true }];
+  if (mp.active) for (const r of mp.avatars.values()) people.push({ name: r.name || 'FIGHTER', side: r.side ?? 'spectate' });
+  const list = (side) => people.filter((p) => (p.side ?? 'spectate') === side)
+    .map((p) => `<span class="who${p.you ? ' you' : ''}">${p.name.replace(/[<>&]/g, '')}${p.you && mp.active ? ' (YOU)' : ''}</span>`).join('');
+  for (const f of ['red', 'blue']) {
+    const html = list(f) || '<span class="none">AI only</span>';
+    if ($(`#${f}Roster`).innerHTML !== html) $(`#${f}Roster`).innerHTML = html;
+    const standing = client ? mp.meta?.counts?.[f] : enemies.enemies.filter((e) => e.alive && e.faction === f).length;
+    $(`#${f}Count`).textContent = war && standing != null ? ` · ${standing} STANDING` : '';
+  }
+  const watchers = list('spectate');
+  if ($('#watchRoster').innerHTML !== watchers) $('#watchRoster').innerHTML = watchers;
+  const R = enemies.result;
+  $('#warStatus').textContent = !war ? 'NOT STARTED' : R ? (R.winner ? `${R.winner.toUpperCase()} WON` : 'NO ONE LEFT STANDING') : 'BATTLE IN PROGRESS';
+  $('#warStatus').style.color = war && R?.winner ? FACTIONS[R.winner].css : '';
+  const launch = $('#launchWar');
+  launch.style.display = client ? 'none' : '';
+  launch.textContent = !war ? 'LAUNCH FACTION WAR' : R ? 'LAUNCH A NEW BATTLE' : 'RESTART THE WAR';
+  partyEl.querySelectorAll('.joinSide').forEach((b) => { b.textContent = b.dataset.side === enemies.playerSide ? 'YOUR SIDE' : `JOIN ${b.dataset.side.toUpperCase()}`; });
 }
 
 // Spectating: the player is taken off the field and the camera flies free.
@@ -259,7 +334,7 @@ function placeLocal() {
   setGhost(ghost);
   player.regenScale = enemies.mode === 'pvp' ? DUEL_REGEN : 1;
   if (ghost) return;
-  player.respawn(); // online, the 'respawn' event puts you at mp.spawnPoint
+  player.respawn({ fresh: true }); // a fresh start: full kit. Online, the 'respawn' event puts you at mp.spawnPoint
   if (!mp.active) {
     if (enemies.mode === 'war') { // start with your side
       const a = enemies.warAngle + (enemies.playerSide === 'red' ? 0 : Math.PI), A = enemies.arena;
@@ -338,9 +413,10 @@ function updateHud(dt) {
   }
   else if (player.state === 'spearStuck') h = 'LMB — PULL IT OUT · RMB — LET GO';
   else if (player.state === 'bandage') h = player.bandage?.phase === 'rise' ? '' : 'MOVE TO STOP';
-  else if (player.retrievable) h = 'LMB — TAKE YOUR SWORD';
-  else if (player.spearRetrievable) h = 'LMB — TAKE YOUR SPEAR';
-  else if (player.hammerRetrievable) h = 'LMB — PICK UP YOUR HAMMER';
+  else if (player.state === 'move' && player.pickupTarget) {
+    const w = player.pickupTarget;
+    h = `${w === player.weapon ? 'LMB / F' : 'F'} — ${w === 'hammer' ? 'PICK UP YOUR HAMMER' : `TAKE YOUR ${w.toUpperCase()}`}`;
+  }
   else if (player.weapon === 'sword' && player.swordAway) h = player.lodged?.wall && !player.lodged.enemy ? 'YOUR SWORD IS STUCK IN THE WALL' : player.lodged ? 'YOUR SWORD IS STUCK IN THEM' : 'YOUR SWORD IS ON THE GROUND';
   else if (player.weapon === 'spear' && player.spearAway) h = player.spearAwayText ?? '';
   else if (player.weapon === 'hammer' && player.hammerOut) h = player.hammerAwayText ?? '';
@@ -382,6 +458,62 @@ function updateHud(dt) {
 
 // ---------- feedback: sounds, hitstop, camera shake ----------
 let hitstop = 0, shake = 0;
+
+// ---------- lock-on (Q) ----------
+// The camera keeps the target framed, you face it while you circle (Shift runs free) and your attacks go at it.
+// Q again lets go; it drops by itself if they get too far away, and moves on to someone close if they die.
+const LOCK_RANGE = 26, LOCK_KEEP = 34;
+let lockOn = null;
+const lockMark = document.getElementById('lockmark');
+const _lockPt = new THREE.Vector3(), _lockNdc = new THREE.Vector3();
+function lockable(e) {
+  if (!e || e.disposed || e.fading || !e.alive) return false;
+  if ('side' in e) { // someone else online (enemies on a client are puppets, judged like enemies below)
+    if (!mp.active) return false;
+    return enemies.mode === 'pvp' || !mp.allies(e);
+  }
+  return enemies.playerHostileTo(e);
+}
+function lockCandidates() {
+  const list = enemies._enemies.slice();
+  for (const r of enemies.extraTargets ?? []) if (!list.includes(r)) list.push(r);
+  return list.filter(lockable);
+}
+function lockPoint(e, out = _lockPt) { return out.copy(e.position).setY(e.position.y + 1.2); }
+// The best target: near the middle of the screen first, then the closest.
+function pickLock(maxRange = LOCK_RANGE, maxAngle = 1.1, skip = null) {
+  const f = cam.flatForward();
+  let best = null, bestS = Infinity;
+  for (const e of lockCandidates()) {
+    if (e === skip) continue;
+    const dx = e.position.x - player.position.x, dz = e.position.z - player.position.z;
+    const d = Math.hypot(dx, dz);
+    if (d > maxRange) continue;
+    const ang = d < 0.01 ? 0 : Math.acos(THREE.MathUtils.clamp((dx * f.x + dz * f.z) / d, -1, 1));
+    if (ang > maxAngle && d > 5) continue;
+    const score = ang * 9 + d * 0.35;
+    if (score < bestS) { bestS = score; best = e; }
+  }
+  return best;
+}
+function updateLock(ctl) {
+  const can = !player.ghost && player.state !== 'dead';
+  if (can && ctl.wasPressed('KeyQ')) {
+    lockOn = lockOn ? null : (pickLock() ?? pickLock(12, Math.PI)); // nobody ahead: whoever's closest around you
+  }
+  if (lockOn && !can) lockOn = null;
+  if (lockOn && !lockable(lockOn)) lockOn = can ? pickLock(12, 1.4, lockOn) : null; // they're down for good: the next one close by
+  if (lockOn && Math.hypot(lockOn.position.x - player.position.x, lockOn.position.z - player.position.z) > LOCK_KEEP) lockOn = null;
+  cam.lockAt = lockOn ? lockPoint(lockOn) : null;
+  player.lockYaw = lockOn ? Math.atan2(lockOn.position.x - player.position.x, lockOn.position.z - player.position.z) : null;
+}
+function drawLockMark() {
+  if (!lockOn) { if (lockMark.style.display !== 'none') lockMark.style.display = 'none'; return; }
+  _lockNdc.copy(lockPoint(lockOn)).project(camera);
+  if (_lockNdc.z > 1) { lockMark.style.display = 'none'; return; }
+  lockMark.style.display = 'block';
+  lockMark.style.transform = `translate(${(_lockNdc.x * 0.5 + 0.5) * innerWidth}px, ${(-_lockNdc.y * 0.5 + 0.5) * innerHeight}px)`;
+}
 player.onEvent = (name, d = {}) => {
   mp.playerEvent(name, d); // others hear your swings, rolls, the bow
   switch (name) {
@@ -514,7 +646,7 @@ player.onEvent = (name, d = {}) => {
       shake = Math.max(shake, 0.3);
       break;
     case 'hammerGround': audio?.at(d.point).kickImpact?.(d.hard ? 0.7 : 0.35); break;
-    case 'hammerPickUp': audio?.weaponSwap?.('sword'); break;
+    case 'hammerPickUp': case 'weaponBack': audio?.weaponSwap?.('sword'); break;
     case 'hammered': hitstop = Math.max(hitstop, 0.14); shake = Math.max(shake, 1.2); hurtFlash = Math.max(hurtFlash, 0.7); screenBlood.hit(0.4); break;
     case 'bandageStart': audio?.roll?.(); break;
     case 'bandageWrap': audio?.weaponSwap?.('bow'); break;
@@ -586,7 +718,7 @@ addEventListener('resize', () => {
 const clock = new THREE.Clock();
 const IDLE_INPUT = { down: () => false, wasPressed: () => false, mouseDX: 0, mouseDY: 0, lmb: false, lmbPressed: false, lmbReleased: false, rmbPressed: false, locked: false };
 const _fwd = new THREE.Vector3(), _up = new THREE.Vector3();
-let time = 0;
+let time = 0, menuRefreshT = 0;
 function frame() {
   requestAnimationFrame(frame); // scheduled first: one bad frame logs an error instead of freezing the game
   const realDt = Math.min(clock.getDelta(), 1 / 20);
@@ -596,6 +728,7 @@ function frame() {
   // Online the fight doesn't pause: with the menu open your fighter just stands there (no input reaches it).
   const online = mp.active, menuOpen = !input.locked && !window.game?.runUnlocked;
   const ctl = menuOpen ? IDLE_INPUT : input;
+  if (menuOpen && (menuRefreshT -= realDt) <= 0) { menuRefreshT = 0.5; renderParty(); } // others change sides, soldiers fall
   if (menuOpen && !online) {
     if (!player.ghost) cam.update(realDt, input, player.position, player.aiming || player.throwAiming, world.heightAt); // keep the menu backdrop framed on the player
     camera.updateMatrixWorld();
@@ -608,6 +741,7 @@ function frame() {
   hitstop = Math.max(0, hitstop - realDt);
   time += dt;
 
+  updateLock(ctl);
   if (player.ghost) updateSpectator(realDt);
   else cam.update(realDt, ctl, player.position, player.aiming || player.throwAiming, world.heightAt);
   if (shake > 0.001) {
@@ -620,12 +754,14 @@ function frame() {
   if (!player.ghost && (player.weapon === 'bow' || player.weapon === 'spear' || player.weapon === 'hammer')) updateAimPoint();
   ctx.colliders = world.colliders.concat(enemies.colliders, mp.colliders([]));
   if (!player.ghost) player.update(dt, ctl, cam, world, ctx);
+  else player.updateCorpse(dt); // watching after you fell: your body still sinks away in time
   const focus = player.ghost ? spec.pos : player.position;
   enemies?.update(dt, focus);
   arrows.update(dt);
   sparks.update(dt);
   world.update(dt, time, focus);
   updateHud(realDt);
+  drawLockMark();
   renderer.render(scene, window.game?.debugCamera ?? camera);
   input.endFrame();
 }

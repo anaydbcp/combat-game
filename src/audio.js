@@ -54,6 +54,11 @@
  * Graph: voices -> world bus (low-health low-pass) -> master gain -> glue compressor -> limiter -> destination,
  * plus a shared reverb send (generated outdoor impulse, frequency-dependent decay) that returns into the world bus.
  * Loud hits briefly duck the ambience.
+ *
+ * Voice budget: every placed sound builds its own little graph, and a big battle asks for 50+ a second (footsteps,
+ * blood, swings...). That much overloads the audio thread and the output drops out. So placed sounds are culled by
+ * how much they matter (TIER): minor ones only nearby, each kind capped per second, and the less important ones
+ * skipped while many are already playing. HRTF panning (costly) only for close sounds; equal-power further out.
  */
 
 const clamp01 = (v) => {
@@ -90,6 +95,8 @@ export function createAudio() {
   let chirpTimer = null;
 
   let src = null;      // world position (+ voice) of the sound being built, set through at()
+  let wanted = false;  // unlocked once: keep the context running (the browser may suspend it, e.g. on a device change)
+  let resumeT = 0;
   let pendingSrc = null;
   const lis = { x: 0, y: 0, z: 0 };
   let ambDuck = null;   // ambience gain, ducked under loud hits
@@ -390,7 +397,7 @@ export function createAudio() {
     const air = bq('lowpass', Math.max(1200, 20000 * Math.exp(-dist / 45)), 0.5, t);
     head.connect(air);
     const pn = ctx.createPanner();
-    pn.panningModel = 'HRTF';
+    pn.panningModel = dist < 10 ? 'HRTF' : 'equalpower'; // HRTF is the costly part: only where it's heard
     pn.distanceModel = 'inverse';
     pn.refDistance = 2.5;
     pn.rolloffFactor = 1.15;
@@ -1637,6 +1644,7 @@ export function createAudio() {
   // ---------------------------------------------------------------- control
 
   function unlock() {
+    wanted = true;
     if (!ctx) {
       if (!build()) return;
       if (ambienceWanted) buildAmbience();
@@ -1650,6 +1658,11 @@ export function createAudio() {
   function setListener(pos, fwd, up) {
     lis.x = pos.x; lis.y = pos.y; lis.z = pos.z;
     if (!ctx) return;
+    if (wanted && ctx.state !== 'running' && performance.now() > resumeT) { // suspended / interrupted: bring it back
+      resumeT = performance.now() + 1000;
+      const r = ctx.resume?.();
+      if (r && r.catch) r.catch(() => {});
+    }
     const L = ctx.listener, t = ctx.currentTime;
     if (L.positionX) {
       L.positionX.setTargetAtTime(pos.x, t, 0.01); L.positionY.setTargetAtTime(pos.y, t, 0.01); L.positionZ.setTargetAtTime(pos.z, t, 0.01);
@@ -1675,11 +1688,39 @@ export function createAudio() {
     }
   };
 
+  // Voice budget (see the header). TIER: 0 = small detail, 1 = body / movement, 2 = blows landing (always wanted).
+  const TIER = {
+    enemyStep: 0, footstep: 0, bloodDrip: 0, weaponSwap: 0, roll: 0, stabCharge: 0, bloodSplat: 0,
+    bloodSpurt: 1, swordSwing: 1, bowRelease: 1, arrowWhiz: 1, enemyPain: 1, bodyFall: 1, hurt: 1,
+    swordHit: 2, blockClang: 2, perfectClang: 2, fleshSlash: 2, fleshStab: 2, arrowFlesh: 2, arrowImpact: 2,
+    boneHit: 2, kickImpact: 2, stabThrust: 2, enemyDeath: 2,
+  };
+  const REACH = [20, 45, 80];          // metres: beyond this a sound of that tier isn't played
+  const PER_SEC = [6, 7, 14];          // most of one kind started per second
+  const LIFE = [0.45, 0.9, 1.2];       // roughly how long one plays (s), for counting what's sounding now
+  const BUSY = [14, 24, 40];           // skip a tier once this many placed sounds are playing
+  const playing = [];                  // end times of placed sounds now playing
+  const kindT = {};                    // kind -> recent start times
+  function admit(kind, p) {
+    const tier = TIER[kind] ?? 1, t = ctx ? ctx.currentTime : 0;
+    const d = Math.hypot(p.x - lis.x, p.y - lis.y, p.z - lis.z);
+    if (d > REACH[tier]) return false;
+    while (playing.length && playing[0] <= t) playing.shift();
+    if (playing.length >= BUSY[tier] && !(tier === 2 && d < 8)) return false; // a blow right by you always lands
+    const ks = (kindT[kind] ??= []);
+    while (ks.length && ks[0] <= t - 1) ks.shift();
+    if (ks.length >= PER_SEC[tier] && d > 6) return false;
+    ks.push(t);
+    const end = t + LIFE[tier];
+    let i = playing.length; while (i > 0 && playing[i - 1] > end) i--;
+    playing.splice(i, 0, end);
+    return true;
+  }
   // Positional variant of the API: audio.at(pos, { voice }).enemyPain(0.7). The next call is placed there.
-  const positional = (fn) => (...args) => {
+  const positional = (fn, kind) => (...args) => {
     src = pendingSrc;
     pendingSrc = null;
-    try { fn(...args); } catch (e) { /* audio must never break the game */ } finally { src = null; }
+    try { if (!src || admit(kind, src)) fn(...args); } catch (e) { /* audio must never break the game */ } finally { src = null; }
   };
   const raw = {
     footstep, roll, swordSwing, stabCharge, stabThrust, swordHit, bowRelease, arrowImpact, weaponSwap,
@@ -1687,7 +1728,7 @@ export function createAudio() {
     blockClang, perfectClang, enemyStep, arrowWhiz, bloodSplat, hurt,
   };
   const spatial = {};
-  for (const [k, fn] of Object.entries(raw)) spatial[k] = positional(fn);
+  for (const [k, fn] of Object.entries(raw)) spatial[k] = positional(fn, k);
   function at(pos, opts) {
     pendingSrc = pos ? { x: pos.x, y: pos.y, z: pos.z, voice: opts?.voice ?? null } : null;
     return spatial;

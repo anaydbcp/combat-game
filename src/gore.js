@@ -393,22 +393,42 @@ function groundSplatTexture() {
   return toTex(c);
 }
 
-function poolTexture() {
-  const W = 256;
-  const [c, g] = canvas(W, W);
-  g.filter = 'blur(1.5px)';
-  noisyCircle(g, 128, 128, 104, 0.32);
-  const gr = g.createRadialGradient(128, 128, 0, 128, 128, 120);
-  gr.addColorStop(0, '#1e0102'); gr.addColorStop(0.75, '#330204'); gr.addColorStop(1, '#4a0306');
-  g.fillStyle = gr; g.fill();
-  for (let i = 0; i < 9; i++) {
-    const a = Math.random() * 6.28;
-    noisyCircle(g, 128 + Math.cos(a) * 85, 128 + Math.sin(a) * 85, rand(12, 26), 0.4);
-    g.fillStyle = '#360205'; g.fill();
+// Density stamp for the ground blood field (see BloodField): one channel, stored as density / 2. A noisy body with a
+// soft (logistic) edge — 0.5 right on its outline, a tail reaching past it so nearby stamps add up and bridge — plus
+// a ring of sharper satellite droplets. pool: a bigger, rounder body with no satellites (a pool spreading).
+function densityStamp(pool = false) {
+  const W = pool ? 256 : 128, h = W / 2;
+  const data = new Uint8Array(W * W);
+  const R = pool ? W * rand(0.33, 0.36) : W * rand(0.16, 0.22);
+  const waves = [];
+  for (let k = 2; k <= (pool ? 6 : 9); k++) waves.push([k, Math.random() * 6.28, rand(0.02, pool ? 0.07 : 0.11) / Math.sqrt(k - 1)]);
+  const soft = R * 0.3;           // how far past its outline a stamp still adds density: the reach for merging
+  const sats = [];
+  for (let i = 0; !pool && i < 14; i++) {
+    const a = Math.random() * 6.28, d = rand(R * 1.15, h - 8), rr = rand(1.6, 4.5) * (1.15 - d / h);
+    sats.push([h + Math.cos(a) * d, h + Math.sin(a) * d, rr, rand(1, 2.2), a]);
   }
-  g.filter = 'none';
-  g.clearRect(0, 0, W, 2); g.clearRect(0, W - 2, W, 2); g.clearRect(0, 0, 2, W); g.clearRect(W - 2, 0, 2, W);
-  return toTex(c);
+  for (let y = 0; y < W; y++) for (let x = 0; x < W; x++) {
+    const dx = x + 0.5 - h, dy = y + 0.5 - h, r = Math.hypot(dx, dy), th = Math.atan2(dy, dx);
+    let edge = R;
+    for (const [k, ph, amp] of waves) edge += R * amp * Math.sin(k * th + ph);
+    let d = 1 / (1 + Math.exp((r - edge) / soft));
+    d += 0.35 * Math.max(0, 1 - r / edge);                     // a little thicker in the middle
+    // a faint wide halo, well under the threshold alone: where many drops land close together the halos add up
+    // and fill the gaps between them, so a dense spatter becomes one stain while a sparse one stays separate drops
+    if (!pool) d += 0.4 * Math.exp(-((r / (R * 1.6)) ** 2));
+    for (const [sx, sy, rr, st, a] of sats) {
+      const ox = x + 0.5 - sx, oy = y + 0.5 - sy, c = Math.cos(a), s = Math.sin(a);
+      const u = ox * c + oy * s, v = (-ox * s + oy * c) / st;
+      d += 1.25 / (1 + Math.exp((Math.hypot(u, v) - rr) / 0.9));
+    }
+    d *= Math.min(1, (h - Math.max(Math.abs(dx), Math.abs(dy))) / 4); // nothing at the border
+    data[y * W + x] = Math.min(255, Math.max(0, d * 127.5));
+  }
+  const t = new THREE.DataTexture(data, W, W, THREE.RedFormat, THREE.UnsignedByteType);
+  t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter;
+  t.generateMipmaps = true; t.needsUpdate = true;
+  return t;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -752,12 +772,16 @@ function alphaMaterial(mat) {
 class Splats {
   // bright: colour gain (upright surfaces mostly sit in shade or side light, where dark blood reads black)
   // maxSize: how big a clump may grow (0 = never merge, e.g. runs hanging down a wall)
-  constructor(scene, textures, perVariant, bright = 1, maxSize = 1.1) {
+  // makeMat: material per texture (default: lit decals); reach: how close (relative to the sizes) a drop must land
+  // to join a splat. dirty: set whenever anything changed (the blood field re-renders then).
+  constructor(scene, textures, perVariant, bright = 1, maxSize = 1.1, { makeMat = null, reach = 0.55 } = {}) {
     this.scene = scene;
     this.per = perVariant;
     this.bright = bright;
     this.maxSize = maxSize;
-    this.materials = textures.map((tex) => alphaMaterial(new THREE.MeshLambertMaterial({
+    this.reach = reach;
+    this.dirty = true;
+    this.materials = textures.map((tex) => makeMat ? makeMat(tex) : alphaMaterial(new THREE.MeshLambertMaterial({
       map: tex, transparent: true, depthWrite: false,
       polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
     })));
@@ -805,13 +829,14 @@ class Splats {
       if (!b) continue;
       for (const r of b) {
         const d = (r.x - x) ** 2 + (r.y - y) ** 2 + (r.z - z) ** 2;
-        const reach = (r.size + size) * 0.55;
+        const reach = (r.size + size) * this.reach;
         if (d < reach * reach && d < bd && r.nx * normal.x + r.ny * normal.y + r.nz * normal.z > 0.8) { best = r; bd = d; }
       }
     }
     return best;
   }
   _write(r) {
+    this.dirty = true;
     this._p.set(r.x, r.y, r.z);
     this._s.set(r.size * r.sx, 1, r.size * r.sz);
     this._m.compose(this._p, r.q, this._s);
@@ -873,6 +898,7 @@ class Splats {
     this.count++;
   }
   _setAlpha(r, a) {
+    this.dirty = true;
     r.alpha = a;
     const at = r.m.geometry.attributes.instAlpha;
     at.array[r.i] = a;
@@ -896,6 +922,7 @@ class Splats {
     m.instanceMatrix.needsUpdate = true;
     m.instanceColor.needsUpdate = true;
     this.count--;
+    this.dirty = true;
   }
   // Age everything (a few times a second is plenty): old splats fade out and go.
   update(dt) {
@@ -916,6 +943,7 @@ class Splats {
     }
   }
   clear() {
+    this.dirty = true;
     this.grid.clear();
     this.count = 0;
     for (const list of this.chunks) {
@@ -934,60 +962,158 @@ const _wc = new THREE.Vector3(), _wa = new THREE.Vector3(), _wd = new THREE.Vect
 const _wnm = new THREE.Matrix3(), _sn = new THREE.Vector3(), _sp = new THREE.Vector3(), _sp2 = new THREE.Vector3();
 const _up = new THREE.Vector3(), _zx = new THREE.Vector3(), _xx = new THREE.Vector3();
 
-// A blood pool conforming to the terrain that spreads as volume is added.
-const POOL_R = 1.5;
-function poolMaterial(tex) {
-  return new THREE.MeshPhysicalMaterial({
-    map: tex, transparent: true, depthWrite: false, roughness: 0.12, metalness: 0.0, envMapIntensity: 0.12,
-    specularIntensity: 0.5, specularColor: new THREE.Color(0.5, 0.1, 0.1),
-    polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
-  });
+// Ground blood as one field instead of separate decals, so stains that touch flow into each other (metaballs):
+// every ground splat and pool is drawn, additively, as a soft density stamp into a top-down map of the ground
+// around the player; the terrain shader paints blood wherever the summed density passes a threshold. Two drops side
+// by side become one stain with a smooth outline, a soaked patch one big puddle. Fading splats lose density, so a
+// stain shrinks back from its edges as it soaks in. Blood beyond the map's window isn't drawn (it follows the player).
+const FIELD_RES = 4096, FIELD_SPAN = 64, FIELD_SHIFT = 8;
+class BloodField {
+  constructor(renderer) {
+    this.renderer = renderer;
+    this.scene = new THREE.Scene();
+    this.rt = new THREE.WebGLRenderTarget(FIELD_RES, FIELD_RES, {
+      type: THREE.HalfFloatType, format: THREE.RedFormat, depthBuffer: false,
+      minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false,
+    });
+    const h = FIELD_SPAN / 2;
+    this.cam = new THREE.OrthographicCamera(-h, h, h, -h, 1, 3000);
+    this.cam.rotation.set(-Math.PI / 2, 0, 0);   // looking straight down: screen up = world -Z
+    this.cx = 0; this.cz = 0;
+    this.uniforms = { bloodMap: { value: this.rt.texture }, bloodWin: { value: new THREE.Vector3(0, 0, FIELD_SPAN) } };
+    this.dirty = true;
+    this._cc = new THREE.Color();
+    this.poolGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+    this.poolGeo.setAttribute('instAlpha', new THREE.Float32BufferAttribute([1, 1, 1, 1], 1));
+  }
+  // additive density stamp (instanced splats or a single pool mesh); gain scales how thick it is
+  stampMaterial(tex, gain = 1) {
+    return new THREE.ShaderMaterial({
+      uniforms: { map: { value: tex }, gain: { value: gain } },
+      vertexShader: /* glsl */`
+        attribute float instAlpha;
+        varying vec2 vUv;
+        varying float vA;
+        void main() {
+          vUv = uv;
+          vA = instAlpha;
+          #ifdef USE_INSTANCING_COLOR
+          vA *= instanceColor.r;
+          #endif
+          vec4 p = vec4(position, 1.0);
+          #ifdef USE_INSTANCING
+          p = instanceMatrix * p;
+          #endif
+          gl_Position = projectionMatrix * viewMatrix * modelMatrix * p;
+        }`,
+      fragmentShader: /* glsl */`
+        uniform sampler2D map;
+        uniform float gain;
+        varying vec2 vUv;
+        varying float vA;
+        void main() { gl_FragColor = vec4(texture2D(map, vUv).r * 2.0 * vA * gain, 0.0, 0.0, 1.0); }`,
+      transparent: true, depthTest: false, depthWrite: false,
+      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation,
+      blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+    });
+  }
+  // Paint the field onto the terrain: dark red where it passes the threshold, darker and wetter where it's thick.
+  attach(material) {
+    const U = this.uniforms;
+    material.onBeforeCompile = (sh) => {
+      sh.uniforms.bloodMap = U.bloodMap; sh.uniforms.bloodWin = U.bloodWin;
+      sh.vertexShader = sh.vertexShader
+        .replace('#include <common>', '#include <common>\nvarying vec2 vBloodXZ;')
+        .replace('#include <begin_vertex>', `#include <begin_vertex>
+          #ifdef USE_INSTANCING
+          vBloodXZ = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xz;
+          #else
+          vBloodXZ = (modelMatrix * vec4(transformed, 1.0)).xz;
+          #endif`);
+      sh.fragmentShader = sh.fragmentShader
+        .replace('#include <common>', '#include <common>\nuniform sampler2D bloodMap;\nuniform vec3 bloodWin;\nvarying vec2 vBloodXZ;\nfloat bloodA = 0.0, bloodCore = 0.0;')
+        .replace('#include <color_fragment>', `#include <color_fragment>
+          {
+            vec2 bUv = vec2((vBloodXZ.x - bloodWin.x) / bloodWin.z + 0.5, 0.5 - (vBloodXZ.y - bloodWin.y) / bloodWin.z);
+            float bD = texture2D(bloodMap, bUv).r;
+            bD *= smoothstep(0.5, 0.43, max(abs(bUv.x - 0.5), abs(bUv.y - 0.5)));   // thins out toward the window edge
+            float bW = max(fwidth(bD) * 0.7, 0.015);
+            bloodA = smoothstep(0.5 - bW, 0.5 + bW, bD);
+            bloodCore = smoothstep(0.8, 4.0, bD);
+            vec3 bCol = mix(vec3(0.062, 0.0016, 0.0024), vec3(0.016, 0.0004, 0.0006), bloodCore);
+            diffuseColor.rgb = mix(diffuseColor.rgb, bCol, bloodA * 0.97);
+          }`)
+        .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = mix(roughnessFactor, mix(0.6, 0.3, bloodCore), bloodA);')
+        // wet, but don't mirror the sky: keep the sun's glint, damp the environment reflection
+        .replace('#include <lights_fragment_maps>', '#include <lights_fragment_maps>\n#if defined( RE_IndirectSpecular )\nradiance *= mix(1.0, 0.3, bloodA);\n#endif');
+    };
+    material.customProgramCacheKey = () => 'terrainBloodField';
+    material.needsUpdate = true;
+  }
+  // Re-draw the map if anything changed, or the player wandered far enough that the window has to follow.
+  render(focus) {
+    if (focus && Math.max(Math.abs(focus.x - this.cx), Math.abs(focus.z - this.cz)) > FIELD_SHIFT) {
+      this.cx = Math.round(focus.x); this.cz = Math.round(focus.z);
+      this.dirty = true;
+    }
+    if (!this.dirty) return;
+    this.dirty = false;
+    this.cam.position.set(this.cx, 1500, this.cz);
+    this.cam.updateMatrixWorld();
+    this.uniforms.bloodWin.value.set(this.cx, this.cz, FIELD_SPAN);
+    const r = this.renderer, prevRT = r.getRenderTarget(), prevAlpha = r.getClearAlpha();
+    r.getClearColor(this._cc);
+    const prevShadow = r.shadowMap.autoUpdate;
+    r.shadowMap.autoUpdate = false;
+    r.setRenderTarget(this.rt);
+    r.setClearColor(0x000000, 0);
+    r.clear(true, false, false);
+    r.render(this.scene, this.cam);
+    r.setRenderTarget(prevRT);
+    r.setClearColor(this._cc, prevAlpha);
+    r.shadowMap.autoUpdate = prevShadow;
+  }
 }
+
+// A blood pool that spreads as volume is added: a thick stamp in the blood field, so it runs together with the
+// splats around it.
+const POOL_R = 1.5;
+const POOL_BODY = 0.69;   // the pool stamp's outline spans about this much of its quad
 class Pool {
   constructor(gore, x, z, tex) {
     this.gore = gore;
     this.center = new THREE.Vector3(x, gore.world.heightAt(x, z), z);
     this.volume = 0; this.radius = 0.02; this.opacity = 1; this.age = 0; this.dead = false;
-    const seg = 14;
-    const geo = new THREE.PlaneGeometry(POOL_R * 2, POOL_R * 2, seg, seg).rotateX(-Math.PI / 2);
-    const p = geo.attributes.position;
-    for (let i = 0; i < p.count; i++) {
-      const wx = x + p.getX(i), wz = z + p.getZ(i);
-      p.setY(i, gore.world.heightAt(wx, wz) - this.center.y + 0.014);
-    }
-    geo.computeVertexNormals();
-    this.tex = tex.clone();
-    this.tex.needsUpdate = true;
-    this.mat = poolMaterial(this.tex);
-    this.mesh = new THREE.Mesh(geo, this.mat);
+    this.mat = gore.field.stampMaterial(tex, 2.6);
+    this.mesh = new THREE.Mesh(gore.field.poolGeo, this.mat);
     this.mesh.position.copy(this.center);
     this.mesh.rotation.y = Math.random() * Math.PI * 2;
-    this.mesh.receiveShadow = true;
-    this.mesh.renderOrder = 1;
-    gore.scene.add(this.mesh);
+    this.mesh.frustumCulled = false;
+    gore.field.scene.add(this.mesh);
     this._apply();
   }
   add(litres) { if (!this.dead) { this.volume += litres; this.age = 0; this.opacity = 1; } }
   _apply() {
-    const s = Math.max(0.001, this.radius / POOL_R);
-    this.tex.repeat.set(1 / s, 1 / s);
-    this.tex.offset.set(0.5 - 0.5 / s, 0.5 - 0.5 / s);
+    this.mesh.scale.setScalar(Math.max(0.001, this.radius * 2 / POOL_BODY));
+    this.mat.uniforms.gain.value = 2.6 * this.opacity;
     this.mesh.visible = this.radius > 0.025 && this.opacity > 0.01;
+    this.gore.field.dirty = true;
   }
   update(dt) {
+    const r0 = this.radius, o0 = this.opacity;
     // left alone long enough, it soaks in and fades away (see SPLAT_HOLD / SPLAT_FADE)
     this.age += dt;
     if (this.age > SPLAT_HOLD) this.opacity = Math.max(0, 1 - (this.age - SPLAT_HOLD) / SPLAT_FADE);
     // ~1.6 mm film thickness; a pool spreads slowly (viscous) and stops at POOL_R.
     const target = Math.min(POOL_R * 0.98, Math.sqrt((this.volume * 0.001) / (Math.PI * 0.0016))); // litres -> m^3
     if (target > this.radius) this.radius = Math.min(target, this.radius + dt * (0.03 + 0.12 * (target - this.radius)));
-    this.mat.opacity = this.opacity;
-    this._apply();
+    if (this.radius !== r0 || this.opacity !== o0) this._apply();
   }
   dispose() {
     this.dead = true;
     this.mesh.removeFromParent();
-    this.mesh.geometry.dispose(); this.mat.dispose(); this.tex.dispose();
+    this.mat.dispose();
+    this.gore.field.dirty = true;
   }
 }
 
@@ -1001,9 +1127,18 @@ export class Gore {
     this.audio = audio;
     this.droplets = new Droplets(scene, 3200);
     this.mist = new Mist(scene, 420);
-    this.splats = new Splats(scene, [0, 1, 2, 3].map(groundSplatTexture), 420);
+    // blood on the terrain is one merged field; splats on raised flat tops (rocks, ruin floors) stay decals
+    this.field = new BloodField(world.renderer);
+    for (const m of world.groundMaterials ?? [world.terrain.material]) this.field.attach(m);
+    this.splats = new Splats(this.field.scene, [0, 1, 2, 3, 4, 5].map(() => densityStamp()), 500, 1, 1.1,
+      { makeMat: (t) => this.field.stampMaterial(t), reach: 0.3 });
+    this.ledgeSplats = new Splats(scene, [0, 1, 2].map(groundSplatTexture), 150);
     this.pools = [];
-    this.poolTex = poolTexture();
+    this.poolTex = densityStamp(true);
+    // a zero-strength pool stamp kept in the field so its shader variant compiles now, not on the first death
+    const warmPool = new THREE.Mesh(this.field.poolGeo, this.field.stampMaterial(this.poolTex, 0));
+    warmPool.frustumCulled = false;
+    this.field.scene.add(warmPool);
     this.lastDripSound = 0;
     this.time = 0;
     this._n = new THREE.Vector3();
@@ -1066,12 +1201,11 @@ export class Gore {
     this.warmGroup = new THREE.Group();
     this.warmGroup.position.set(0, -500, 0);
     const streak = this.makeStreakMaterial();
-    const pool = poolMaterial(this.poolTex);
-    this.warmMats = [streak, pool];
+    this.warmMats = [streak];
     const impact = this.makeImpactMaterial();
     this.warmMats.push(impact);
     const M = this.materials;
-    for (const m of [...M.slash, M.stab, M.arrow, M.splatter, ...M.bruise, ...M.burst, ...M.crush, M.spatterBurst, streak, pool, impact]) {
+    for (const m of [...M.slash, M.stab, M.arrow, M.splatter, ...M.bruise, ...M.burst, ...M.crush, M.spatterBurst, streak, impact]) {
       const mesh = new THREE.Mesh(geo, m);
       mesh.frustumCulled = false;
       mesh.receiveShadow = true;
@@ -1210,7 +1344,10 @@ export class Gore {
     return n;
   }
   // A stain on a solid surface (any orientation).
-  splatSurface(p, n, size) { (n.y > 0.8 ? this.splats : this.wallSplats).add(p.x, p.y, p.z, n, size); }
+  splatSurface(p, n, size) {
+    const S = n.y <= 0.8 ? this.wallSplats : Math.abs(p.y - this.world.heightAt(p.x, p.z)) < 0.15 ? this.splats : this.ledgeSplats;
+    S.add(p.x, p.y, p.z, n, size);
+  }
   // A run of blood hanging down a surface from p.
   runDown(p, n, width, len) {
     if (Math.abs(n.y) > 0.25) return; // only down something upright (on a slope a flat run would hang off it)
@@ -1245,6 +1382,7 @@ export class Gore {
   // fades out on its own (SPLAT_HOLD / SPLAT_FADE).
   clearGround() {
     this.splats.clear();
+    this.ledgeSplats.clear();
     this.wallRuns.clear();
     this.wallSplats.clear();
     for (const p of this.pools) p.dispose();
@@ -1258,7 +1396,7 @@ export class Gore {
     p.dispose();
   }
 
-  update(dt) {
+  update(dt, focus) {
     this.time += dt;
     if (this.warmGroup && (this.warmT -= dt) <= 0) {
       this.warmGroup.removeFromParent();
@@ -1283,7 +1421,10 @@ export class Gore {
     for (const p of this.pools) p.update(dt);
     for (let i = this.pools.length - 1; i >= 0; i--) if (this.pools[i].opacity <= 0) { this.pools[i].dispose(); this.pools.splice(i, 1); }
     this.splats.update(dt);
+    this.ledgeSplats.update(dt);
     this.wallSplats.update(dt);
+    if (this.splats.dirty) { this.splats.dirty = false; this.field.dirty = true; }
+    this.field.render(focus);
     this.wallRuns.update(dt);
   }
 }

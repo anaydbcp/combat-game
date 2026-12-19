@@ -10,7 +10,7 @@
 //    (whose receiveAttack does the damage); a hit on an EnemyPuppet is sent to the host (whose Enemy takes it).
 //    The host's enemies fight remote players through the code they already use against each other (faction war),
 //    so their blows land on the RemotePlayer and are sent the same way.
-//  - The host decides the rules (mode, sizes, friendly fire, respawns, PvP toughness) and sends them in `meta`.
+//  - The host decides the rules (mode, sizes, friendly fire, respawns, toughness) and sends them in `meta`.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
@@ -18,14 +18,16 @@ import { PlayerBody } from './player-body.js';
 import { createSword, createSpear, createHammer, createBow } from './weapons.js';
 import { Enemy, capsulesSegmentHit, capsuleHitInfo, bloodBurst } from './enemy.js';
 import { Net } from './net.js';
+import { fadeDeadBody } from './gibs.js';
 
 const PUBLIC_URL = import.meta.env.VITE_PUBLIC_URL || 'https://anaydbcp.github.io/combat-game/'; // where friends join from
 
-// How much of a hit's damage lands when one PLAYER hits another (the host picks). Enemies always hit for real.
+// Toughness: how much of a blow's damage lands on a player (AI or player blows; the host picks online, you alone).
+// Enemies themselves are never affected.
 export const TOUGHNESS = { NORMAL: 1, TOUGH: 0.45, 'VERY TOUGH': 0.22 };
-export const PVP_BLEED = 0.3;   // x bleeding from player-on-player wounds (with any toughness but NORMAL)
+export const PVP_BLEED = 0.3;   // x bleeding from wounds (with any toughness but NORMAL)
 export const DUEL_REGEN = 2.5;  // x blood regeneration in a duel
-export const DEFAULT_RULES = { mode: 'fight', friendlyFire: false, respawn: true, toughness: 'VERY TOUGH' };
+export const DEFAULT_RULES = { mode: 'fight', friendlyFire: false, respawn: true, toughness: 'VERY TOUGH', lobby: null }; // lobby: 'war' while the host sets a war up
 
 const SEND_RATE = 1 / 20;
 const ENEMY_RATE = 1 / 12;
@@ -272,6 +274,7 @@ class RemotePlayer extends Puppet {
   update(dt, t) {
     if (!this.pose(t)) return;
     if (this.flags & F.ghost) { this.root.visible = false; for (const w of this.weapons) w.visible = false; } // spectating
+    fadeDeadBody(this, !!(this.flags & F.dead) && !(this.flags & F.ghost), dt); // lying dead a while: fades out as their client sinks it
     this.body.update(dt, !this.alive, this.position);
     const head = this.bones.Head;
     if (this.tag && head) {
@@ -419,6 +422,8 @@ export class Multiplayer {
     this.sounds = [];           // positional sounds played here this tick, for everyone else
     this.handling = false;      // true while acting on a message: what it causes isn't echoed back out
     this.name = localStorage.getItem('combat.name') || `FIGHTER ${Math.floor(Math.random() * 90 + 10)}`;
+    // your toughness when playing alone (online the host's rules.toughness decides)
+    this.soloToughness = TOUGHNESS[localStorage.getItem('combat.toughness')] ? localStorage.getItem('combat.toughness') : 'NORMAL';
     this.onChange = null;       // menu re-render
     this.onRules = null;        // (rules, reset) => the game switches mode / starts over
     this.template = null;
@@ -504,7 +509,14 @@ export class Multiplayer {
     if (!s || s === 'spectate') return false;
     return this.rules.mode === 'fight' || r.side === s;
   }
-  pvpScale() { return TOUGHNESS[this.rules.toughness] ?? 1; }
+  // How tough the local fighter is against every blow (AI or player): the host's rule online, your own choice alone.
+  get toughness() { return this.active ? this.rules.toughness : this.soloToughness; }
+  setSoloToughness(t) { this.soloToughness = t; localStorage.setItem('combat.toughness', t); }
+  applyToughness() {
+    const scale = TOUGHNESS[this.toughness] ?? 1;
+    this.player.damageScale = scale;
+    this.player.bleedScale = scale >= 1 ? 1 : PVP_BLEED;
+  }
 
   setName(n) {
     this.name = (n || '').trim().slice(0, 16).toUpperCase() || 'FIGHTER';
@@ -560,7 +572,7 @@ export class Multiplayer {
       sizes: { ...E.factionSize }, counts: { red: count('red'), blue: count('blue') },
       armies: { red: E.armies.red?.label ?? null, blue: E.armies.blue?.label ?? null },
       result: E.result ? { winner: E.result.winner, left: E.result.left } : null,
-      warAngle: E.warAngle, arena: [E.arena.x, E.arena.z],
+      warAngle: E.warAngle, arena: [E.arena.x, E.arena.z], skill: { ...E.skill },
     });
   }
 
@@ -646,7 +658,7 @@ export class Multiplayer {
     }
     return {
       t: 's', ts: performance.now(), n: this.name, w: pl.weapon, f, bt: r4(pl.stateTime), fy: r4(pl.facing),
-      k: this.kills, d: this.deaths, sd: this.rules.mode === 'war' ? this.enemies.playerSide : null, ma,
+      k: this.kills, d: this.deaths, sd: this.rules.mode === 'war' || this.rules.lobby === 'war' ? this.enemies.playerSide : null, ma, // sides count while the host sets a war up too
       bn: this.localBones.length, pose: buf.slice(0, len),
     };
   }
@@ -691,6 +703,7 @@ export class Multiplayer {
   }
 
   update(dt) {
+    this.applyToughness();
     if (!this.active) return;
     this.sendT -= dt;
     if (this.sendT <= 0) {
@@ -837,6 +850,7 @@ export class Multiplayer {
     if (m.result && !E.result) E.result = { ...m.result, t: E.time };
     if (!m.result) E.result = null;
     E.warAngle = m.warAngle; E.arena.set(m.arena[0], E.arena.y, m.arena[1]);
+    if (m.skill) Object.assign(E.skill, m.skill); // shown in the war setup (the host's AI is the one that thinks)
     if (!this.joinedGame || before.mode !== m.rules.mode) { this.joinedGame = true; this.clearPuppets(); this.onRules?.(this.rules, true); }
     else this.onRules?.(this.rules, false);
   }
@@ -879,12 +893,9 @@ export class Multiplayer {
     if (!m.enemy) this.lastHitBy = { id: m.from, t: performance.now() };
     const o = { type: m.type, power: m.power, from, hit, dir, edge: m.edge ? v3(m.edge) : null, skewer: false, blockable: m.blockable, knockDown: !!m.knockDown };
     if (m.force > 1) o.force = m.force;
-    // another player's blow lands softer (the host's toughness setting); the host's soldiers hit for real
-    const scale = m.enemy ? 1 : this.pvpScale();
-    pl.damageScale = scale;
-    pl.bleedScale = m.enemy || scale >= 1 ? 1 : PVP_BLEED;
-    let res;
-    try { res = pl.receiveAttack(o); } finally { pl.damageScale = 1; pl.bleedScale = 1; }
+    // lands softer by the host's toughness setting, a player's blow or a soldier's alike (applyToughness)
+    this.applyToughness();
+    const res = pl.receiveAttack(o);
     if ((res === 'blocked' || res === 'perfect') && m.type !== 'blunt' && m.type !== 'arrow') this.send({ t: 'blockedYou', to: m.from, perfect: res === 'perfect' });
     if ((res === 'hit' || res === 'skewered') && hit) {
       this.send({ t: 'wound', att: m.from, type: m.type, power: m.power, force: m.force, pt: this.vec(hit.point), dir: m.dir, edge: m.edge });

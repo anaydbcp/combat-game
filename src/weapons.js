@@ -392,3 +392,64 @@ export class ArrowSystem {
     if (object && !object.isInstancedMesh) object.attach(a.mesh);
   }
 }
+
+// ---------- x-ray marker for a weapon you've lost ----------
+// A thrown / dropped / stuck weapon of yours shows a soft gold silhouette and a small glow that draw over
+// everything (walls, trees, bodies), so you always know where it is.
+let glowTex = null;
+function glowTexture() {
+  if (glowTex) return glowTex;
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(255,236,190,1)');
+  grad.addColorStop(0.25, 'rgba(255,200,110,0.65)');
+  grad.addColorStop(1, 'rgba(255,170,60,0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 64);
+  glowTex = new THREE.CanvasTexture(c);
+  glowTex.colorSpace = THREE.SRGBColorSpace;
+  return glowTex;
+}
+
+function buildXray(obj, mid) {
+  const x = new THREE.Group();
+  x.name = 'xray';
+  const mat = new THREE.MeshBasicMaterial({ color: 0xffc766, transparent: true, opacity: 0.4, depthTest: false, depthWrite: false, fog: false });
+  for (const child of obj.children) {
+    const cc = child.clone(true);
+    cc.traverse((o) => {
+      if (!o.isMesh) return;
+      o.material = mat;
+      o.castShadow = o.receiveShadow = false;
+      o.renderOrder = 998;
+    });
+    x.add(cc);
+  }
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(), color: 0xffffff, transparent: true, depthTest: false, depthWrite: false, fog: false, sizeAttenuation: false }));
+  sprite.position.copy(mid);
+  sprite.scale.setScalar(0.035);
+  sprite.renderOrder = 999;
+  x.add(sprite);
+  x.userData = { mat, sprite };
+  obj.add(x);
+  obj.userData.xray = x;
+  return x;
+}
+
+// on: show the marker; t: a running time for the pulse.
+export function setWeaponXray(obj, on, t = 0) {
+  let x = obj.userData.xray;
+  if (!x) {
+    if (!on) return;
+    const mid = (obj.userData.tipLocal ?? obj.userData.headLocal ?? new THREE.Vector3(0, 0.8, 0)).clone().multiplyScalar(0.55);
+    x = buildXray(obj, mid);
+  }
+  x.visible = on;
+  if (!on) return;
+  const p = 0.5 + 0.5 * Math.sin(t * 3.2);
+  x.userData.mat.opacity = 0.28 + 0.22 * p;
+  x.userData.sprite.material.opacity = 0.55 + 0.45 * p;
+  x.userData.sprite.scale.setScalar(0.038 + 0.016 * p);
+}

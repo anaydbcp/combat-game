@@ -457,3 +457,85 @@ Order = most fun first (user's call: new weapons, bandaging, enemy behaviour fir
   hits only, enemies always hit for real. Hosting keeps your current game; clients' mode controls are locked;
   everyone picks their own side in a war (an online side change only re-places you).
 - Limits: clients can't impale / skewer / nail AI (stabs just wound); host-side impaling shows via pose sync.
+
+### Strong / weak AI per side + offline toughness (2026-12-18, user request between tasks)
+- Esc menu: WEAK AI / STRONG AI per war side (red, blue) and for normal fights (`enemies.skill = { red, blue, fight }`,
+  saved as `combat.skill.*`); takes effect at once on everyone of that side (`EnemyManager.setSkill`, `Enemy.setBrain`).
+- User rule: NO stat differences — same weapons, damage, health, move/swing/roll speeds. Strong = decisions only
+  (src/tactics.js): whole kit always (sword, spear, hammer, bow) and switches with range/situation; free kick (no damage,
+  staggers / knocks off balance), jumps (the player's jump numbers) and the hammer jump slam; rolls in on archers;
+  hit-and-run spacing; never trades into an incoming swing; vs another AI waits at the edge of its reach until it can't
+  answer (capped ~1–2 s); perfect-ish reads (blocks, steps off a stab on release); rolls out from under arrows in flight;
+  point-blank bow; kept-range archery with cover. Swaps / hops only out of reach (a swap is an opening).
+- Fixed along the way: `_separate` also pushed fighters away from the OTHER side when either was an archer (stalled
+  duels at 2.4 m). Now teammates only.
+- Measured (accelerated sims, 3v3 war): weak v weak 4–4; strong v weak 10–1 (1 draw), usually 2–3 strong left.
+  Strong v strong fights run long (often 150 s+).
+- TOUGHNESS (Esc menu RULES row) now works offline in every mode (`combat.toughness`, default NORMAL = unchanged);
+  online the host's rule now also scales AI hits on players (online default is still VERY TOUGH).
+
+### The land beyond the walls (2026-12-18, user request: "the background looks like it cuts out")
+- Was: a 9 m dirt bank behind the walls, the 130 m ground square ending, flat sky behind (looked like a bowl).
+- Now (src/vista.js): the palace sits on a hilltop. `outerLand(x, z, WALL)` (added into `heightAt`, 0 inside the
+  walls) = low rubble bank, the brow at ~46–60 m, a long slope down ~64 m to a valley (lakes at WATER -74 in its
+  hollows), rolling hills from ~300 m, mountains from ~1 km (tallest north-west, toward the sun), a high rim to 3.4 km.
+- `buildVista`: a polar-grid mesh out to 3.6 km. Its inner rings are snapped onto the courtyard terrain square's edge
+  (65 m, 5 cm under it) so the two meet without a seam. No polygonOffset: at grazing angles it pushed the land behind the lake.
+  Triangles must wind CCW seen from above (the first try drew nothing from above).
+- Haze replaces three's fog (ShaderChunk fog_* patched at import of vista.js): height fog (HAZE density/base/falloff,
+  thins with altitude so peaks stand out), coloured per view direction (warm toward SUN_DIR). The sky (`dressSky`)
+  fades into the same `hazeColor` at the horizon and has drifting procedural clouds (uTime). scene.fog stays a FogExp2
+  only so three turns fog on; its colour is unused.
+- Far scenery = Quaternius models only: ~950 trees (Tree_1/2/3, DeadTree_2 from ruins.glb; `farTree*` protos) scattered
+  by `forestAt`, plus two ruined watchtowers (`far_*` protos at K*2) on far hilltops. Far protos: no colliders, shadows or
+  arrow hits, split into 16 angular x 2 distance sectors so out-of-view ones are culled. Still 60 fps (vsync cap).
+
+### Faction war: launch screen, players on opposite sides, AI fights every player (2026-12-18, user request)
+- Bug fixed: in a war the AI picks targets per group from `EnemyManager._hostileUnits(f)`, which only had the host's own
+  player and the other side's AI; joined players (`extraFoes`, RemotePlayers) were only used by `_assignFoes` (normal
+  fights). Now `_hostileUnits` includes every remote player on the other side, and side strength counts them (1.2 each).
+  Tested host RED + joiner BLUE: all red AI went for the joiner, blue AI for the host.
+- Menu (main.js `renderWar`, styles in index.html `.army`): picking FACTION WAR no longer starts a battle; it opens the
+  setup: RED vs BLUE cards (soldier count, WEAK/STRONG AI, the players on that side by name, JOIN button), WATCH THE
+  BATTLE (spectators listed), and LAUNCH FACTION WAR (host / alone: new battle with those settings, straight in).
+  During a war it reads BATTLE IN PROGRESS / X WON, with live "n STANDING" per side; the button restarts.
+- Online: the host's setup is published as `rules.lobby = 'war'` (DEFAULT_RULES.lobby), so joiners see the setup and
+  pick their side before the launch (their side is sent in snapshots `sd` during the lobby too); the host's AI skill is
+  sent in meta (`skill`) for display. Clients can't change armies or launch. The menu refreshes every 0.5 s while open.
+- A side change mid-war (alone or online) just moves you (fresh) to your side's end; it no longer restarts the battle.
+
+### Dead bodies / gibs fade away (2026-12-18, user request)
+- Nothing from a death piles up any more. Every gib piece (body parts, meat/bone chunks, flung weapon copies, a spear
+  that was through you) lies there, then sinks into the ground and is removed: body parts after ~10 s (±10%), small
+  chunks after ~7 s, sinking over 2.5 s; body parts also fade out. Part geometry + per-part gib materials are
+  disposed; shared meat/bone/weapon materials are not. Shared by enemy and player explosions (`src/gibs.js`
+  `_expire` / `_remove`; the MAX_CHUNKS cap stays as a backstop).
+- Your own dead body (when you don't respawn: faction war spectating, online with respawns off) lies 10 s, then sinks
+  0.7 m and fades out over 3.5 s and is hidden (`Player.updateCorpse` in `src/player.js`, timeline `CorpseFade` /
+  `BodyFade` in `src/gibs.js`; the ragdoll's particles are lowered). main.js calls it while you spectate. Fading uses
+  cloned materials, restored when it's gone; respawn resets everything. Normal respawn (4 s) is unchanged.
+- Other players online: their client sinks their body (it comes through the snapshots); `fadeDeadBody` in
+  `RemotePlayer.update` (`src/multiplayer.js`) fades it on the same clock and hides it, whole again when they're back.
+- Enemy corpses unchanged (MAX_CORPSES fade); blood on the ground unchanged.
+
+### Dropped enemy weapons sink away (2026-12-18, user request)
+- A dead enemy's weapon no longer lies about for good. What falls from their hand (sword / bow / spear / hammer) lies
+  9 s (`LITTER_WAIT`, counted from when it lands), then sinks 0.3 m into the ground while fading out over 2.5 s and is
+  removed; a sword left stuck in a wall fades in place. Thrown spears / hammers whose thrower is dead: 9 s after the
+  death (loose on the ground, in a wall / tree), the same; one lodged in a corpse goes as that corpse fades; one with
+  bodies nailed up on it stays until they've faded; one in a living fighter stays. Flown out over the walls with the
+  thrower dead: sinks at once. The MAX_THROWN overflow (oldest loose one) also sinks after 9 s instead of lying forever.
+- Code: `src/enemy.js` — `Enemy._deadUpdate` / `_discardDrop` (also takes the hidden back-slung weapon out of the scene),
+  `EnemyManager._ownerlessThrown` / `_sinkThrown` (from `updateThrown`), `discardWeapon` / `_updateLitter` /
+  `_litterStart` / `_litterEnd`, helper `weaponOwn`. Only each copy's own materials (cloned GLB materials, stained steel,
+  bow string line + its geometry) are disposed; mesh geometry is shared with the loaded GLBs and never disposed.
+- A gibbed enemy's weapon goes through gibs.js expiry (it now passes `own: weaponOwn(w)` so it fades and is freed).
+- The player's own lost weapons (gold glow, F to pick up) never go through any of this.
+
+### Audio dropping out in big fights (2026-12-18, user report: "audio randomly clips out")
+- Cause: every placed sound (audio.at) builds its own graph with an HRTF panner; a 15 v 15 war asked for ~54 a second
+  (enemy footsteps 21/s, blood spurts 9/s...) = ~49 HRTF panners + ~330 sources a second -> audio thread overload.
+- Fix (audio.js `admit`, voice budget): TIER per sound kind (0 detail: steps/drips/swaps/rolls, 1 body: spurts, swings,
+  pain, 2 blows landing). Per tier: REACH 20/45/80 m, PER_SEC 6/7/14 of one kind, skipped once BUSY 14/24/40 placed
+  sounds are playing (a blow within 8 m always plays). HRTF only within 10 m, equal-power beyond. Same battle after:
+  ~18 panners + ~115 sources a second. The context also resumes itself if the browser suspends it (setListener).

@@ -13,7 +13,8 @@ import { rotateBoneWorld, twoBoneIK, armLength, curlFingers, worldPos, gripHandl
 import { HealFx } from './bandage.js';
 import { createSword, createBow, createArrowMesh, setSwordGlint, SOCKETS, createSpear, createHammer, SPEAR_TIP, HAMMER_HEAD } from './weapons.js';
 import { POKE, TRIPLE, THROW as SPEAR_THROW, THROW_RELEASE as SPEAR_THROW_RELEASE, LooseSpear } from './spear.js';
-import { SWING, SLAM, SLAM_HIT, HAMMER_CHAMBER, HURL, HURL_RELEASE, PICKUP, PICKUP_GRAB, LooseHammer } from './hammer.js';
+import { SWING, SLAM, SLAM_HIT, HAMMER_CHAMBER, HURL, HURL_RELEASE, PICKUP, PICKUP_GRAB, LooseHammer, DIVE, DIVE_HOLD } from './hammer.js';
+import { STRONG_SKILL, newTactics, thinkStrong, afterAttack, strongDefenseCD, kickTarget, dodgeArrows } from './tactics.js';
 import { Gore, snapshotSkinned, raySnapshot, projectDecal, stainWeaponsAt, forgetStainable } from './gore.js';
 import { BodyStains } from './stains.js';
 import { Gibs } from './gibs.js';
@@ -34,6 +35,22 @@ const REOPEN_DIST = 0.09;          // a hit this close to an old wound tears it 
 const REOPEN_TRAUMA = 1.7;         // ...for this much more damage
 const REOPEN_BLEED = 1.8;          // ...and bleeding
 const FADE_TIME = 2.5;
+// A weapon a dead fighter left lying about (dropped, stuck in a wall, thrown, blown off with the body) stays a while
+// so the death reads, then sinks into the ground fading as it goes (fades in place off a wall) and is gone.
+const LITTER_WAIT = 9;             // seconds it lies there first
+const LITTER_SINK = 2.5;           // seconds to sink / fade away
+const LITTER_DEPTH = 0.3;          // how far it sinks
+// What a weapon copy has to itself (safe to dispose): its cloned GLB materials, its blood-stained steel (makeStainable
+// gives every copy its own), the bow string's line. Mesh geometry is shared with the loaded model: never listed.
+function weaponOwn(obj) {
+  const own = new Set([...(obj.userData.allMats ?? []), ...(obj.userData.steelMats ?? [])]), mats = new Set(), geos = [];
+  obj.traverse((c) => {
+    if (!c.material) return;
+    if (c.isLine && c.geometry) geos.push(c.geometry);
+    for (const m of Array.isArray(c.material) ? c.material : [c.material]) if (own.has(m) || m.userData?.stain || c.isLine) mats.add(m);
+  });
+  return { geos, mats: [...mats] };
+}
 // Seeing to the wounded: a healthy teammate kneels by a hurt one and binds them up (bleeding stops, they get some
 // strength back and take hits better after); alone they can only patch themselves up badly. Both are easy prey.
 const TEND_TIME = 4.5;             // a teammate binding you up
@@ -65,6 +82,7 @@ const SKEWER_HOLD = 1.7;           // seconds they hold a run-through player on 
 const KICK_CHANCE = 0.4;           // instead of ripping the blade out
 const PIN_CHANCE = 0.6;            // with a wall behind you
 const KICK_TIME = 0.72, KICK_CONTACT = 0.38;
+const JUMP_SPEED = 4.9, JUMP_GRAVITY = 15;  // the player's own jump
 const PIN_RANGE = 1.5;             // wall this far behind your chest (along the blade)
 const PIN_DRIVE = 0.34;
 const WALL_TUGS = 1;               // one long, straining wrench (not three tugs)
@@ -601,7 +619,9 @@ export class Enemy {
       this.moveVel.set(0, 0, 0);
       return;
     }
-    if (this.down) { this._updateDown(dt); return; }
+    if (this.down) { this.jump = null; this._updateDown(dt); return; }
+    if (this.jump) this._updateJump(dt);
+    if (this.tac) dodgeArrows(this); // strong: out from under an arrow that's about to hit
     const w = this.weakness, mgr = this.mgr, player = this.foe, ai = this.ai; // 'player' = whoever they're fighting (you, or the other side)
     const toP = new THREE.Vector3();
     if (playerPos) toP.set(playerPos.x - this.position.x, 0, playerPos.z - this.position.z);
@@ -658,6 +678,11 @@ export class Enemy {
             else if (ai.fallbackT <= 0) ai.fallbackT = rand(0.8, 1.3);
           } else if (dist > RESERVE_PRESS + 2.2) ai.pressed = false;
         }
+        if (this.tac) { // the strong brain: the whole kit, its own choices (tactics.js)
+          faceYaw = thinkStrong(this, dt, dist, dirP, targetYaw, desired);
+          this._separate(desired);
+          this._avoidObstacles(desired);
+        } else {
         // throwing the spear / hammer, going to get it back, closing on someone down on their knees (ai.punish)
         const tw = this._thinkThrows(dt, dist, dirP, desired);
         const waiting = ai.role === 'reserve' && !ai.pressed && !ai.punish;
@@ -670,6 +695,7 @@ export class Enemy {
         else if (dist < 2.5) desired.copy(dirP).multiplyScalar(-1.6); // mid-swap: give ground
         this._separate(desired);
         this._avoidObstacles(desired);
+        }
       } else if (this.block) faceRate = 8;
     } else {
       this._stopAim();
@@ -683,6 +709,7 @@ export class Enemy {
     }
     if (this.block) desired.multiplyScalar(0.25);
     if (this.attack?.hold || this.attack?.stuck) desired.set(0, 0, 0);
+    if (this.jump) { desired.copy(this.jump.h); accel = 30; } // in the air: carried on by the take-off
 
     if (faceRate > 0) {
       const d = angleDelta(this.facing, faceYaw), max = (this.roll ? 14 : 5) * dt;
@@ -702,7 +729,7 @@ export class Enemy {
     this._updateArchery(dt);
 
     // animation
-    if (this.roll || this.attack?.kick) { /* the roll / kick clip plays out */ }
+    if (this.roll || this.attack?.kick || this.attack?.kind === 'kick') { /* the roll / kick clip plays out */ }
     else if (this.cheerT > 0 && !this.attack) { this.cheerT -= dt; this.play('Wave', { fade: 0.3 }); if (this.cheerT <= 0) this._locomotionAnim(0.4); }
     else if (this.reactT > 0) {
       this.reactT -= dt;
@@ -847,6 +874,7 @@ export class Enemy {
       obj.throw(grip, vel, new THREE.Vector3(-Math.cos(this.facing), 0, Math.sin(this.facing)), 13);
     }
     mgr.addThrown(obj, this, kind);
+    if (this.kit) this.kit[kind] = false; // out of the kit until they pick it back up
     this.ai.fetch = { obj, kind };
     this.ai.fetchCD = rand(0.8, 1.6);
     this.ai.throwCD = rand(...THROW_CD);
@@ -862,6 +890,12 @@ export class Enemy {
 
   _drawSidearm() {
     if (!this.alive || !this.sword?.userData.emptyHand) return;
+    if (this.tac) { // the strong: back to the sword if they still have it, else what's left
+      const k = this.kit;
+      this._equipMelee(k.sword ? 'sword' : k.spear ? 'spear' : k.hammer ? 'hammer' : 'sword');
+      this.sfx?.weaponSwap?.('sword');
+      return;
+    }
     const old = this.sword;
     const s = createSword();
     this.mgr.scene.add(s);
@@ -919,8 +953,14 @@ export class Enemy {
     o.taken = true; o.gone = true;
     this.mgr.removeThrown(o);
     const old = this.sword;
-    if (old && old !== o.mesh) { old.removeFromParent(); forgetStainable(old); }
+    if (old && old !== o.mesh) {
+      if (this.tac && !old.userData.emptyHand && !this.swordless) { old.removeFromParent(); this.kitMeshes[this.meleeKind] = old; } // put away, kept
+      else { old.removeFromParent(); forgetStainable(old); }
+    }
+    if (this.swordless && this.kit) { this.swordless = false; this.kit.sword = false; }
+    if (this.kit) this.kit[F.kind] = true;
     this.sword = o.mesh;
+    this.sword.visible = true;
     this.meleeKind = F.kind;
     if (F.kind === 'hammer') this.sword.userData.tipLocal = new THREE.Vector3(0, HAMMER_HEAD, 0);
     this.ai.fetch = null;
@@ -1101,9 +1141,9 @@ export class Enemy {
       if (p.state === 'slash' && dist < 3.0) {
         ai.seenMove = p.melee;
         const u = p.stateTime / p.melee.duration;
-        if (this.defenseCD <= 0 && u < p.melee.active[0] && Math.random() < skill * 0.85) {
+        if (this.defenseCD <= 0 && u < p.melee.active[0] && Math.random() < (this.tac ? 0.97 : skill * 0.85)) {
           const canBlock = this.canBlockWith;
-          const kind = canBlock && Math.random() < 0.7 ? 'block' : 'back';
+          const kind = canBlock && Math.random() < (this.tac ? 0.8 : 0.7) ? 'block' : this.tac ? 'side' : 'back';
           let t = rand(0.03, 0.13);
           if (kind === 'block') {
             // time the guard so the cut lands early in it (a perfect block); less skill = sloppier timing
@@ -1114,12 +1154,13 @@ export class Enemy {
         }
       } else if (p.state === 'stabCharge' && dist < 3.8 && p.stabCharge > 0.12) {
         ai.seenMove = p.melee; // stabs can't be blocked: get off the line
-        if (this.defenseCD <= 0 && Math.random() < skill * 0.8) ai.pending = { t: rand(0.05, 0.3), kind: 'side', melee: p.melee };
+        if (this.tac) ai.pending = { t: 3, kind: 'side', melee: p.melee, onRelease: true }; // strong: wait for the thrust itself, then step off it
+        else if (this.defenseCD <= 0 && Math.random() < skill * 0.8) ai.pending = { t: rand(0.05, 0.3), kind: 'side', melee: p.melee };
       } else if (p.state === 'spearPoke' && dist < 3.6) {
         // a quick jab from out of sword reach: knock it aside, or give ground
         ai.seenMove = p.melee;
         const u = p.stateTime / p.melee.duration;
-        if (this.defenseCD <= 0 && u < p.melee.active[0] && Math.random() < skill * 0.55) {
+        if (this.defenseCD <= 0 && u < p.melee.active[0] && Math.random() < (this.tac ? 0.95 : skill * 0.55)) {
           const canBlock = this.canBlockWith;
           const kind = canBlock && Math.random() < 0.6 ? 'block' : 'back';
           const impact = (p.melee.active[0] + 0.25 * (p.melee.active[1] - p.melee.active[0]) - u) * p.melee.duration;
@@ -1129,7 +1170,7 @@ export class Enemy {
         // a maul coming round on a long, slow wind-up: most see it coming and get clear
         ai.seenMove = p.melee;
         const u = p.stateTime / p.melee.duration;
-        if (this.defenseCD <= 0 && u < p.melee.active[0] - 0.08 && Math.random() < Math.min(0.9, 0.35 + skill * 0.8)) {
+        if (this.defenseCD <= 0 && u < p.melee.active[0] - 0.08 && Math.random() < (this.tac ? 0.98 : Math.min(0.9, 0.35 + skill * 0.8))) {
           const lead = (p.melee.active[0] - u) * p.melee.duration;
           ai.pending = { t: Math.max(0.02, lead - rand(0.25, 0.5)), kind: Math.random() < 0.6 ? 'back' : 'side', melee: p.melee };
         }
@@ -1138,30 +1179,39 @@ export class Enemy {
     // a spear wound back to throw, aimed at me: dive out of the way (sometimes)
     if ((p.state === 'spearThrow' || p.state === 'hammerThrow') && p.melee && ai.seenMove !== p.melee && !this.attack && dist < 30 && this.mgr.playerAimingAt(this, true)) {
       ai.seenMove = p.melee;
-      if (this.defenseCD <= 0 && Math.random() < skill * 0.5) { this.defenseCD = rand(1, 1.8); this._startRoll('side', dirP); }
+      if (this.defenseCD <= 0 && Math.random() < (this.tac ? 0.95 : skill * 0.5)) { this.defenseCD = this.tac ? strongDefenseCD() : rand(1, 1.8); this._startRoll('side', dirP); }
     }
-    if (ai.pending) {
+    if (ai.pending?.onRelease) {
+      // a charged stab held at them: off the line the moment it's let go (a cancelled one: forget it)
+      const k = ai.pending;
+      if ((k.t -= dt) <= 0 || (p.state !== 'stabCharge' && p.state !== 'stab')) ai.pending = null;
+      else if (p.state === 'stab' && dist < 4.2) { ai.pending = null; this.defenseCD = strongDefenseCD(); this._startRoll('side', dirP); this.ai.cooldown = 0; }
+    } else if (ai.pending) {
       ai.pending.t -= dt;
       if (ai.pending.t <= 0) {
         const k = ai.pending;
         ai.pending = null;
         if (p.melee === k.melee && (p.state === 'slash' || p.state === 'stabCharge' || p.state === 'stab' || p.state === 'spearPoke'
           || p.state === 'hammerSwing')) {
-          this.defenseCD = rand(0.6, 1.2);
+          this.defenseCD = this.tac ? strongDefenseCD() : rand(0.6, 1.2);
           if (k.kind === 'block') this._startBlock();
-          else this._startRoll(k.kind, dirP);
+          else { this._startRoll(k.kind, dirP); if (this.tac) this.ai.cooldown = 0; } // strong: out of the way and straight back in
         }
       }
     }
-    // a bow drawn on a swordsman: roll out of the line now and then
-    if (this.weapon === 'sword' && this.defenseCD <= 0 && this.mgr.playerAimingAt(this) && Math.random() < dt * 1.1 * skill) {
-      this.defenseCD = rand(1.2, 2.2);
-      this._startRoll('side', dirP);
+    // a bow drawn on a swordsman: roll out of the line now and then (strong: often, or a hop off the line)
+    // (strong: no guessing — they roll out from under the arrow itself once it's loosed, tactics.dodgeArrows; meanwhile a
+    // hop now and then spoils the aim)
+    if (this.weapon === 'sword' && this.defenseCD <= 0 && this.mgr.playerAimingAt(this) && Math.random() < dt * (this.tac ? 0.6 : 1.1 * skill)) {
+      this.defenseCD = this.tac ? strongDefenseCD() : rand(1.2, 2.2);
+      if (this.tac) this.hop(_v2.set(dirP.z, 0, -dirP.x).multiplyScalar(Math.random() < 0.5 ? 3.2 : -3.2));
+      else this._startRoll('side', dirP);
     }
   }
 
-  // kind: 'side' (perpendicular to the player), 'back' (away and to the side)
+  // kind: 'side' (perpendicular to the player), 'back' (away and to the side), 'in' (toward them)
   _startRoll(kind, dirP) {
+    if (this.jump) return;
     const side = new THREE.Vector3(dirP.z, 0, -dirP.x).multiplyScalar(Math.random() < 0.5 ? 1 : -1);
     // prefer the side with more room (away from obstacles and teammates)
     const probe = (v) => {
@@ -1172,7 +1222,8 @@ export class Enemy {
       return pen;
     };
     if (probe(side) > probe(side.clone().negate())) side.negate();
-    const dir = side.multiplyScalar(kind === 'back' ? 0.75 : 1).addScaledVector(dirP, kind === 'back' ? -0.7 : -0.25).normalize();
+    // 'in': rolling at them (closing the gap), a little off the line
+    const dir = side.multiplyScalar(kind === 'back' ? 0.75 : kind === 'in' ? 0.45 : 1).addScaledVector(dirP, kind === 'back' ? -0.7 : kind === 'in' ? 0.9 : -0.25).normalize();
     this._cancelAttack();
     this._stopAim();
     this.block = null;
@@ -1249,7 +1300,7 @@ export class Enemy {
   _updateSwap(dt) {
     const s = this.swap;
     s.t += dt;
-    if (!s.done && s.t >= SWAP_TIME * 0.5) { s.done = true; this.weapon = s.to; }
+    if (!s.done && s.t >= SWAP_TIME * 0.5) { s.done = true; this.weapon = s.to; if (s.kind) this._equipMelee(s.kind); }
     if (s.t >= SWAP_TIME) this.swap = null;
   }
 
@@ -1257,7 +1308,7 @@ export class Enemy {
   _separate(desired) {
     if (this.ai.care?.kneel) return; // on their knees: they stay put
     for (const o of this.mgr._enemies) {
-      if (o === this || !o.alive || o.fading || o === this.ai.care?.partner) continue;
+      if (o === this || !o.alive || o.fading || o === this.ai.care?.partner || o.faction !== this.faction) continue; // (the other side: that's the fight)
       const dx = this.position.x - o.position.x, dz = this.position.z - o.position.z, d = Math.hypot(dx, dz);
       const want = this.ai.role === 'archer' || o.ai.role === 'archer' ? 3.0 : 1.5;
       if (d < want && d > 1e-4) { const k = (want - d) * 1.8 / d; desired.x += dx * k; desired.z += dz * k; }
@@ -1402,10 +1453,21 @@ export class Enemy {
     let a;
     const kind = this.meleeKind ?? 'sword';
     const low = this._foeLow(); // on their knees / on the ground: thrust, slam, flurry
-    const stab = kind === 'sword' && comboIdx === null && (low || (dist > 1.5 ? Math.random() < 0.4 : Math.random() < 0.15));
-    if (kind === 'spear') {
+    const want = this.nextMove; // the strong brain's pick (tactics.js); null: the usual roll of the dice
+    this.nextMove = null;
+    const stab = kind === 'sword' && comboIdx === null && (want ? want === 'stab' : (low || (dist > 1.5 ? Math.random() < 0.4 : Math.random() < 0.15)));
+    if (want === 'kick') {
+      // a boot in the middle: no blade, it shoves them off balance (tactics.js / _kickHit)
+      a = {
+        kind: 'kick', keys: [{ t: 0, ...clonePose(start) }, { t: 0.25, ...clonePose(GUARD) }, { t: 1, ...clonePose(GUARD) }],
+        duration: KICK_TIME, active: [KICK_CONTACT - 0.06, KICK_CONTACT + 0.12], lunge: [0.08, KICK_CONTACT, 1.5], trackUntil: KICK_CONTACT - 0.1, power: 0,
+      };
+    } else if (want === 'dive' && kind === 'hammer') {
+      // the jump slam (the player's own): up overhead in the air, held there on the way down (_updateAttack)
+      a = { kind: 'slam', dive: true, keys: keysFrom(start, DIVE), duration: DIVE.duration, active: DIVE.active, lunge: [0, 0, 0], trackUntil: DIVE_HOLD, power: DIVE.power };
+    } else if (kind === 'spear') {
       // a jab from out past sword reach, or the three-poke flurry
-      const m = Math.random() < (low ? 0.6 : 0.3) ? TRIPLE : POKE;
+      const m = (want ? want === 'triple' : Math.random() < (low ? 0.6 : 0.3)) ? TRIPLE : POKE;
       const slow = m === POKE ? 1.25 : 1.15;
       a = {
         kind: 'poke', keys: keysFrom(start, m), duration: m.duration * slow, active: m.windows ? [m.windows[0][0], m.windows[2][1]] : m.active,
@@ -1414,7 +1476,7 @@ export class Enemy {
       };
     } else if (kind === 'hammer') {
       // the wide swing, or up overhead and brought straight down on you
-      if (low || Math.random() < 0.4) {
+      if (want ? want === 'slam' : (low || Math.random() < 0.4)) {
         const f = 0.38; // time spent getting it up over the head
         const keys = [
           { t: 0, ...clonePose(start) },
@@ -1463,7 +1525,10 @@ export class Enemy {
     this.prevHitTip = null;
     this.mgr.lastAttackT = this.mgr.time;
     if (this.foe) this.foe.lastAttackedT = this.mgr.time;
-    this.play(w > 0.6 ? 'Idle' : 'Idle_Sword', { fade: 0.2 });
+    if (a.kind === 'kick') {
+      const k = this.actions.Kick_Right;
+      this.play('Kick_Right', { fade: 0.1, once: true, timeScale: k ? k.getClip().duration / KICK_TIME : 1, restart: true });
+    } else this.play(w > 0.6 ? 'Idle' : 'Idle_Sword', { fade: 0.2 });
     if (stab || a.kind === 'slam') this.sfx?.stabCharge?.();
   }
 
@@ -1487,6 +1552,7 @@ export class Enemy {
       } else if (a.holdT > SKEWER_HOLD) { p.ripFree?.(this); a.hold = false; }
       if (!a.pin) { this.flinchV.x += (Math.random() - 0.5) * dt * 3; this.flinchV.z += (Math.random() - 0.5) * dt * 3; }
     } else a.t += dt * a.speed;
+    if (a.dive && this.jump) a.t = Math.min(a.t, DIVE_HOLD * a.duration); // overhead until the feet touch down
     a.u = Math.min(1, a.t / a.duration);
     // track the player through the windup, commit once the blade is moving
     if (a.u < a.trackUntil) {
@@ -1504,17 +1570,113 @@ export class Enemy {
       a.swung = true;
       if (a.kind === 'stab' || a.kind === 'poke') this.sfx?.stabThrust?.(a.power);
       else if (a.kind === 'hswing' || a.kind === 'slam') { this.sfx?.swordSwing?.(1); this.sfx?.roll?.(); }
+      else if (a.kind === 'kick') this.sfx?.roll?.();
       else this.sfx?.swordSwing?.(a.power * 0.85);
     }
     if (a.hold) return;
     if (a.u >= 1) {
       this.attack = null;
+      if (a.kind === 'kick') this._locomotionAnim(0.2);
+      if (this.tac) { afterAttack(this, a, dist); return; } // the strong brain decides what comes next
       this.ai.cooldown = rand(0.7, 1.8) * (1 + w);
       // sometimes chain a second cut
       if (a.kind === 'slash' && !a.combo && Math.random() < 0.35 && dist < ENGAGE_RANGE + 0.5 && w < 0.5 && this._foeAlive()) {
         this._startAttack(dist, (a.idx + 1) % SLASHES.length);
       }
     }
+  }
+
+  // ---- the strong brain's extra moves: a free kick, jumps, the whole kit (see tactics.js) ----
+  // The boot lands if they're right in front: no damage, it knocks them off balance (out of a guard, a draw, a swing).
+  _kickHit(a, foe, vsEnemy) {
+    if (a.done || !foe) return;
+    const t = kickTarget(this, foe);
+    if (!t) return;
+    a.done = true;
+    const dir = _v1.set(foe.position.x - this.position.x, 0, foe.position.z - this.position.z);
+    if (dir.lengthSq() < 1e-6) dir.set(Math.sin(this.facing), 0, Math.cos(this.facing));
+    dir.normalize();
+    this.sfx?.kickImpact?.(1);
+    if (!vsEnemy) foe.stagger(dir.clone().negate(), 2.6, 0.75);
+    else if (foe.kicked) foe.kicked(dir.clone());
+    this.vel.addScaledVector(dir, -0.6); // recoil off the shove
+  }
+  // Booted by someone: knocked back a step, off balance for a moment (whatever they were doing is lost).
+  kicked(dir) {
+    if (!this.alive || this.down || this.impaled || this.invulnerable) return;
+    this._cancelAttack(); this._stopAim();
+    this.block = null; this.swap = null; this.jump = null;
+    this.moveVel.set(0, 0, 0);
+    this.vel.addScaledVector(_v1.set(dir.x, 0, dir.z).normalize(), 2.6);
+    this.flinchV.addScaledVector(_v1, 5);
+    const a = this.play(Math.random() < 0.5 ? 'HitRecieve' : 'HitRecieve_2', { fade: 0.06, once: true, restart: true });
+    this.reactT = a ? Math.min(0.75, a.getClip().duration * 0.8) : 0.7;
+    this.ai.cooldown = Math.max(this.ai.cooldown, 0.6);
+    this.sfx?.enemyPain?.(0.4);
+  }
+  // Off the ground: the player's own jump (same speed, same gravity). h: horizontal velocity carried through the air.
+  hop(h) {
+    if (this.jump || this.down || this.roll || !this.alive) return false;
+    this.jump = { y: 0, vy: JUMP_SPEED, h: new THREE.Vector3(h.x, 0, h.z) };
+    this.block = null;
+    this.sfx?.enemyStep?.(0.8);
+    return true;
+  }
+  _updateJump(dt) {
+    const j = this.jump;
+    j.vy -= JUMP_GRAVITY * dt;
+    j.y += j.vy * dt;
+    if (j.y <= 0 && j.vy < 0) {
+      this.jump = null;
+      const au = this.mgr.audio;
+      if (au?.at) au.at(this.position).enemyStep?.(1);
+    }
+  }
+  // Brain: 'weak' (as everyone always fought) or 'strong' (tactics.js). Same body, kit, damage and speeds either way.
+  setBrain(level) {
+    const strong = level === 'strong';
+    this.brain = strong ? 'strong' : 'weak';
+    if (strong === !!this.tac) return;
+    if (strong) {
+      this.weakTraits = { skill: this.skill, lead: this.lead, pointBlank: this.ai.pointBlank };
+      this.skill = STRONG_SKILL; this.lead = 1; this.ai.pointBlank = true;
+      this.kit ??= { sword: !this.swordless, spear: true, hammer: true }; // everything on them: sword, spear, hammer (and the bow)
+      this.kitMeshes ??= {};
+      this.tac = newTactics();
+    } else {
+      const t = this.weakTraits;
+      if (t) { this.skill = t.skill; this.lead = t.lead; this.ai.pointBlank = t.pointBlank; }
+      this.tac = null;
+      this.nextMove = null;
+    }
+  }
+  // Strong fighters: switch to the spear / hammer / sword at once (the swap time is in _wantMelee). What's put away is
+  // kept, never rebuilt; a sword left in someone is gone from the kit.
+  _equipMelee(kind) {
+    const cur = this.sword, K = this.kitMeshes ?? (this.kitMeshes = {});
+    if (cur && kind === this.meleeKind && !cur.userData.emptyHand && !this.swordless) return;
+    if (this.swordless) { this.swordless = false; if (this.kit) this.kit.sword = false; } // (that one's in someone)
+    else if (cur && !cur.userData.emptyHand) { setSwordGlint(cur, 0); cur.removeFromParent(); K[this.meleeKind] = cur; }
+    else cur?.removeFromParent();
+    let mesh = K[kind];
+    K[kind] = null;
+    if (!mesh) {
+      mesh = kind === 'spear' ? createSpear() : kind === 'hammer' ? createHammer() : createSword();
+      if (kind === 'hammer') mesh.userData.tipLocal = new THREE.Vector3(0, HAMMER_HEAD, 0);
+    }
+    mesh.visible = true;
+    this.mgr.scene.add(mesh);
+    this.sword = mesh;
+    this.meleeKind = kind;
+    this.glintT = 0;
+  }
+  // Swap to a melee weapon (from the bow, or another melee weapon): the same swap as sword <-> bow.
+  _wantMelee(kind) {
+    if (this.swap || this.attack || this.roll || this.block || this.jump) return;
+    if (this.weapon === 'sword' && this.meleeKind === kind && !this.sword.userData.emptyHand && !this.swordless) return;
+    this._stopAim();
+    this.swap = { t: 0, to: 'sword', kind, done: false };
+    this.sfx?.weaponSwap?.('sword');
   }
 
   // ---- the player's own tools, used on the player ----
@@ -1633,6 +1795,7 @@ export class Enemy {
 
   // Their swing was blocked: the blade rebounds and they are thrown off balance.
   recoil(fromDir) {
+    if (this.tac) this.tac.blocked++;
     this._cancelAttack();
     const a = this.play('HitRecieve', { fade: 0.08, once: true, timeScale: 1.1, restart: true });
     if (a) this.reactT = (a.getClip().duration / 1.1) * 0.75;
@@ -1644,6 +1807,7 @@ export class Enemy {
 
   // Their swing met a plain (not perfect) block: both blades bounce and they're straight back to neutral.
   bounce(fromDir) {
+    if (this.tac) this.tac.blocked++;
     this._cancelAttack();
     this.reactT = 0.2;
     this.ai.cooldown = rand(0.6, 1.0);
@@ -1720,6 +1884,7 @@ export class Enemy {
       if (a.win !== wi) { a.win = wi; a.done = false; this.prevHitTip = null; }
     }
     if (a.done) return;
+    if (a.kind === 'kick') { this._kickHit(a, player, vsEnemy); return; }
     let grip = this.sword.position.clone();
     const tip = this.sword.localToWorld(this.sword.userData.tipLocal.clone());
     // only the business end hurts: the spear's head, the hammer's head
@@ -1814,6 +1979,7 @@ export class Enemy {
     return !!f.roll && f.roll.t > f.roll.dur * 0.7;
   }
   _defendAny(dt, f, dist, dirP) {
+    if (this.jump) return; // nothing to be done in the air
     if (f === this.mgr.player) this._defend(dt, f, dist, dirP);
     else this._defendVsEnemy(dt, f, dist, dirP);
   }
@@ -1827,9 +1993,9 @@ export class Enemy {
       if (fFwd.dot(_v2.copy(dirP).negate()) > 0.45) {
         ai.seenMove = a;
         const skill = this.skill * (1 - 0.7 * w);
-        if (this.defenseCD <= 0 && Math.random() < skill * 0.6) {
+        if (this.defenseCD <= 0 && a.kind !== 'kick' && Math.random() < (this.tac ? 0.95 : skill * 0.6)) {
           const impact = ((a.active[0] + 0.3 * (a.active[1] - a.active[0])) - a.u) * a.duration / (a.speed || 1);
-          const kind = a.kind === 'slash' && this.canBlockWith && Math.random() < 0.65 ? 'block' : a.kind === 'slam' || a.kind === 'hswing' ? 'back' : 'side';
+          const kind = a.kind === 'slash' && this.canBlockWith && Math.random() < (this.tac ? 0.8 : 0.65) ? 'block' : a.kind === 'slam' || a.kind === 'hswing' ? 'back' : 'side';
           const t = kind === 'block' ? Math.max(0.02, impact - BLOCK_AIM_T + rand(-1, 0.5) * (0.05 + 0.2 * (1 - skill))) : Math.max(0.02, impact - rand(0.25, 0.45));
           ai.pending = { t, kind, melee: a, foe: f };
         }
@@ -1840,7 +2006,11 @@ export class Enemy {
       if (ai.pending.t <= 0) {
         const k = ai.pending;
         ai.pending = null;
-        if (f.attack === k.melee) { this.defenseCD = rand(0.6, 1.2); if (k.kind === 'block') this._startBlock(); else this._startRoll(k.kind, dirP); }
+        if (f.attack === k.melee) {
+          this.defenseCD = this.tac ? strongDefenseCD() : rand(0.6, 1.2);
+          if (k.kind === 'block') this._startBlock();
+          else { this._startRoll(k.kind, dirP); if (this.tac) this.ai.cooldown = 0; }
+        }
       }
     }
   }
@@ -1853,6 +2023,8 @@ export class Enemy {
 
   _deadUpdate(dt) {
     this._updatePallor(dt);
+    const sd = this.swordDrop; // what fell from their hand: lies there LITTER_WAIT, then the manager sinks it away
+    if (sd?.landed && !sd.discarded && (sd.restT = (sd.restT ?? 0) + dt) > LITTER_WAIT) this._discardDrop();
     if (this.deathHeld) return; // slumped on the blade until it is pulled out
     if (this.topple) this._updateTopple(dt);
     this.deathT += dt;
@@ -1888,7 +2060,8 @@ export class Enemy {
       if (pl && pl.state !== 'dead' && !pl.ghost && !this.attack?.hold) push(pl.position.x, pl.position.z, BODY_MIN);
       for (const c of this.mgr.world.colliders ?? []) push(c.x, c.z, c.r + 0.32);
     }
-    this.position.y = this.mgr.world.heightAt(this.position.x, this.position.z);
+    this.mgr.world.confine?.(this.position);
+    this.position.y = this.mgr.world.heightAt(this.position.x, this.position.z) + (this.jump && this.alive ? this.jump.y : 0);
     this.stumbleOffset *= Math.exp(-dt * 4);
     this.model.position.y = this.mgr.modelY - this.stumbleOffset - (this.alive ? this.weakness * 0.03 + KNEEL_DROP * smooth(0, 1, this.kneelW) : 0);
   }
@@ -2073,6 +2246,7 @@ export class Enemy {
   }
   _updateSwordDrop(dt) {
     const d = this.swordDrop, obj = d.obj;
+    if (d.discarded) return; // the manager's now (sinking away)
     if (d.landed) {
       obj.quaternion.slerp(d.restQ, Math.min(1, dt * 12));
       obj.updateMatrixWorld(true);
@@ -2089,6 +2263,15 @@ export class Enemy {
       d.restQ = new THREE.Quaternion().setFromAxisAngle(UP, Math.random() * Math.PI * 2).multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2));
       this.sfx?.swordHit?.('stone', 0.25);
     }
+  }
+  // The dropped weapon has lain there long enough: hand it to the manager to sink away (dispose leaves it be), and
+  // take the hidden one slung on the back out of the scene too.
+  _discardDrop() {
+    const d = this.swordDrop, obj = d.obj;
+    d.discarded = true;
+    this.keepWeapon = obj;
+    for (const w of [this.sword, this.bow.group]) if (w !== obj && !w.visible) { w.removeFromParent(); forgetStainable(w); }
+    this.mgr.discardWeapon(obj, { wall: !!d.wall, wait: 0 });
   }
 
   _updateCapsules() { updateCapsules(this.caps, this.bounds); }
@@ -2430,7 +2613,7 @@ export class Enemy {
     if (this.swordInWall && this.weapon === 'sword') {
       const st = this.swordInWall;
       this.sword.position.copy(st.grip); this.sword.quaternion.copy(st.quat); this.sword.updateMatrixWorld(true);
-      this.swordDrop = { obj: this.sword, landed: true, restQ: st.quat.clone() };
+      this.swordDrop = { obj: this.sword, landed: true, restQ: st.quat.clone(), wall: true };
       if (dir) this.vel.addScaledVector(_v1.set(dir.x, 0, dir.z).normalize(), 0.8);
       return;
     }
@@ -2725,6 +2908,7 @@ export class Enemy {
         if (!A.bonked) { A.bonked = true; this.sfx?.bodyFall?.(); }
       }
     }
+    this.mgr.world.confine?.(this.position);
     const g = this.mgr.world.heightAt(this.position.x, this.position.z);
     if (this.position.y <= g && A.vel.y < 0) {
       this.position.y = g;
@@ -2787,9 +2971,10 @@ export class Enemy {
     this.mgr.player?.onEvent?.('gib', { point: at });
     // whatever was in their hands goes flying too
     const w = this.weapon === 'bow' ? this.bow.group : this.sword;
-    if (w.parent && w.visible !== false && !this.swordInWall) {
+    if (w.parent && w.visible !== false && !this.swordInWall && !this.swordDrop?.discarded) {
       this.keepWeapon = w;
-      this.mgr.gibs.add(w, new THREE.Vector3(rand(-3, 3), rand(3, 6), rand(-3, 3)), { radius: 0.05, spin: rand(8, 16), contact: 0.03, flat: true });
+      // (gibs.js lets it lie, then sinks it away; it fades and frees what's this copy's own)
+      this.mgr.gibs.add(w, new THREE.Vector3(rand(-3, 3), rand(3, 6), rand(-3, 3)), { radius: 0.05, spin: rand(8, 16), contact: 0.03, flat: true, own: weaponOwn(w) });
     }
     this.swordDrop = null;
     this.dispose();
@@ -3161,8 +3346,8 @@ export class Enemy {
       o.castShadow = false;
     };
     this.root.traverse(swap);
-    this.sword.traverse(swap);
-    this.bow.group.traverse(swap);
+    if (this.keepWeapon !== this.sword) this.sword.traverse(swap); // (keepWeapon: already sinking away on its own)
+    if (this.keepWeapon !== this.bow.group) this.bow.group.traverse(swap);
     this.nocked.visible = false;
   }
   _updateFade(dt) {
@@ -3220,6 +3405,7 @@ export class EnemyManager {
     this.mode = 'fight';
     this.playerSide = 'spectate';            // war only: 'red' | 'blue' | 'spectate'
     this.factionSize = { red: 6, blue: 6 };
+    this.skill = { red: 'weak', blue: 'weak', fight: 'weak' }; // brains: each side in a war, and whoever you fight normally
     this.lost = { red: 0, blue: 0 };
     this.factionT = { red: -1, blue: -1 };
     this.lastShot = {};
@@ -3264,6 +3450,15 @@ export class EnemyManager {
     if (this.mode === 'war') { this.spawnFactionWave('red', true); this.spawnFactionWave('blue', true); }
     else this.spawnWave();
     this._spawnQueued(0);
+  }
+  // Which brain a fighter of this side gets: per side in a faction war, one setting for normal fights.
+  skillFor(faction) { return this.mode === 'war' ? this.skill[faction] ?? 'weak' : this.skill.fight; }
+  // key: 'red' | 'blue' | 'fight'. Takes effect at once (everyone on that side still standing changes how they think).
+  setSkill(key, level) {
+    this.skill[key] = level === 'strong' ? 'strong' : 'weak';
+    const war = this.mode === 'war';
+    if (war ? key === 'fight' : key !== 'fight') return;
+    for (const e of this._enemies) if (e.alive && (!war || e.faction === key)) e.setBrain(this.skill[key]);
   }
   setFactionSize(f, n) {
     this.factionSize[f] = THREE.MathUtils.clamp(Math.round(n), 0, MAX_PARTY);
@@ -3410,6 +3605,7 @@ export class EnemyManager {
       e.ai.squad = q.squad;
       e.ai.archerPref = q.archer;
       e.ai.pointBlank = Math.random() < (q.archer ? 0.4 : 0.12); // some shoot close up instead of drawing a sword
+      e.setBrain(this.skillFor(e.faction));
       if (q.group) { e.ai.group = q.group; q.group.members.push(e); }
       if (q.fade) e.beginSpawnIn();
     }
@@ -3476,17 +3672,103 @@ export class EnemyManager {
   addThrown(obj, owner, kind) {
     const T = (this.thrown ??= []);
     T.push({ obj, owner, kind });
-    if (T.length > MAX_THROWN) { // the oldest one at rest just stays where it lies
-      const i = T.findIndex((t) => t.obj.mode !== 'flight');
-      if (i >= 0) T.splice(i, 1)[0].obj.gone = true;
+    if (T.length > MAX_THROWN) { // the oldest one lying loose: nobody fetches it any more, it sinks away in a while
+      const i = T.findIndex((t) => !t.sinking && (t.obj.mode === 'ground' || (t.obj.mode === 'wall' && !t.obj.victims?.length)));
+      if (i >= 0) { const t = T.splice(i, 1)[0]; t.obj.gone = true; this.discardWeapon(t.obj.mesh, { wall: t.obj.mode === 'wall' }); }
     }
   }
   removeThrown(obj) { if (this.thrown) this.thrown = this.thrown.filter((t) => t.obj !== obj); }
   updateThrown(dt) {
     const T = this.thrown;
     if (!T?.length) return;
-    for (const t of T) if (!t.obj.gone) t.obj.update(dt);
+    for (const t of T) {
+      if (t.obj.gone || t.sinking) continue;
+      if ((!t.owner?.alive || t.owner.gone) && this._ownerlessThrown(t, dt)) continue;
+      t.obj.update(dt);
+      // flown out over the walls: back in the thrower's hand once their hands are free (gone for good if they're dead)
+      const o = t.obj, g = t.kind === 'spear' ? o.pose().grip : o.grip(_v4);
+      if (!this.world.outside?.(g)) continue;
+      if (!t.owner?.alive || t.owner.gone) { o.gone = true; this.discardWeapon(o.mesh, { wait: 0 }); }
+      else if (!t.owner.attack && !t.owner.roll && !t.owner.down) t.owner._grabThrown({ obj: o, kind: t.kind });
+    }
     if (T.some((t) => t.obj.gone)) this.thrown = T.filter((t) => !t.obj.gone);
+  }
+  // A thrown weapon whose thrower is dead: nobody comes for it. In someone alive, or with bodies nailed up on it: it
+  // stays. In a corpse: it goes as the corpse fades. Loose (ground, wall, tree): LITTER_WAIT seconds, then it sinks
+  // away. True once it's been handed over (it's no longer updated; `gone` when it has sunk).
+  _ownerlessThrown(t, dt) {
+    const o = t.obj;
+    if (o.mode === 'flight' || o.held) return false;
+    if (o.mode === 'body') {
+      const host = o.host?.enemy;
+      if (!host || host.alive || !host.gone || host.gibbed) return false; // (no host / blown apart: it falls out onto the ground in update)
+      o.socket?.removeFromParent(); o.socket = null; o.host = null; o.victims = [];
+      this._sinkThrown(t, true);
+      return true;
+    }
+    if (o.victims?.length) { t.nailed = o.victims.every((v) => !v.enemy.alive); return false; }
+    if (this._enemies.some((e) => e.alive && e.ai.fetch?.obj === o)) return false;
+    // (the bodies nailed up on it have faded: it goes with them)
+    if (!t.nailed && (t.restT = (t.restT ?? 0) + dt) < LITTER_WAIT) return false;
+    this._sinkThrown(t, o.mode === 'wall');
+    return true;
+  }
+  _sinkThrown(t, wall) {
+    t.sinking = true; // (still listed while it sinks, so a client sees it go; dropped from the list once it's gone)
+    this.discardWeapon(t.obj.mesh, { wall, wait: 0, onDone: () => { t.obj.gone = true; } });
+  }
+
+  // ---- weapons the dead leave lying about (Enemy._discardDrop, _ownerlessThrown; a gibbed fighter's: gibs.js) ----
+  // Each lies there `wait` seconds, then sinks into the ground fading as it goes (fades in place if it's stuck in a
+  // wall) and is taken out of the scene. Enemies' weapons only: the player's lost ones never come through here.
+  discardWeapon(obj, { wall = false, wait = LITTER_WAIT, onDone = null } = {}) {
+    const L = (this.litter ??= []);
+    if (!obj || L.some((l) => l.obj === obj)) return;
+    L.push({ obj, wall, wait, onDone, t: 0, mats: null, done: false });
+  }
+  _updateLitter(dt) {
+    const L = this.litter;
+    if (!L?.length) return;
+    for (const l of L) {
+      const o = l.obj;
+      if (l.wait > 0) { l.wait -= dt; continue; }
+      if (!l.mats) this._litterStart(l);
+      l.t += dt;
+      const k = clamp01(l.t / LITTER_SINK);
+      for (const [m, op] of l.mats) m.opacity = op * (1 - k);
+      if (!l.wall) { o.position.y = l.y0 - LITTER_DEPTH * k; o.updateMatrixWorld(true); }
+      if (k >= 1) this._litterEnd(l);
+    }
+    if (L.some((l) => l.done)) this.litter = L.filter((l) => !l.done);
+  }
+  _litterStart(l) {
+    const o = l.obj, own = weaponOwn(o), mine = new Set(own.mats), seen = new Map();
+    l.y0 = o.position.y;
+    l.mats = [];
+    l.geos = own.geos;
+    // fade its own materials directly; anything shared (a fallback model's) is cloned for it (all freed at the end)
+    const fade = (m) => {
+      if (seen.has(m)) return seen.get(m);
+      const f = mine.has(m) ? m : m.clone();
+      f.transparent = true; f.needsUpdate = true;
+      l.mats.push([f, f.opacity ?? 1]);
+      seen.set(m, f);
+      return f;
+    };
+    o.traverse((c) => {
+      if (!c.material) return;
+      c.castShadow = false;
+      c.material = Array.isArray(c.material) ? c.material.map(fade) : fade(c.material);
+    });
+  }
+  _litterEnd(l) {
+    const o = l.obj;
+    o.removeFromParent();
+    forgetStainable(o);
+    for (const [m] of l.mats) m.dispose();
+    for (const g of l.geos) g.dispose(); // (the bow string's line; mesh geometry is shared with the loaded model: kept)
+    l.done = true;
+    l.onDone?.();
   }
   // One throw wound up at a target at a time, a few seconds apart (closer together at someone on his knees).
   canThrow(e) {
@@ -3662,11 +3944,13 @@ export class EnemyManager {
     for (const [foe, group] of groups) this._rolesFor(group, foe);
   }
 
-  // Who this side is fighting: everyone on the other side (faction war) and you, if you're against them.
+  // Who this side is fighting: everyone on the other side (faction war), you if you're against them, and anyone
+  // online on the other side (multiplayer.js RemotePlayers in extraFoes, host only).
   _hostileUnits(f) {
     const out = this.mode === 'war' ? this._enemies.filter((o) => o.alive && !o.fading && !o.spawnIn && o.faction !== f) : [];
     const pl = this.player;
     if (pl && !pl.ghost && pl.state !== 'dead' && (this.mode !== 'war' || (this.playerSide !== 'spectate' && this.playerSide !== f))) out.push(pl);
+    if (this.extraFoes) for (const r of this.extraFoes) if (r.alive && this.remoteHostileTo({ faction: f }, r)) out.push(r);
     return out;
   }
 
@@ -3737,7 +4021,8 @@ export class EnemyManager {
     this.battleT += 0.5;
     const pl = this.player;
     const plSide = pl && !pl.ghost && pl.state !== 'dead' && this.playerSide !== 'spectate' ? this.playerSide : null;
-    const str = (f) => this._enemies.reduce((s, e) => s + (e.alive && !e.fading && e.faction === f ? 1 - 0.6 * e.weakness : 0), 0) + (plSide === f ? 1.2 : 0);
+    const str = (f) => this._enemies.reduce((s, e) => s + (e.alive && !e.fading && e.faction === f ? 1 - 0.6 * e.weakness : 0), 0) + (plSide === f ? 1.2 : 0)
+      + (this.extraFoes ?? []).filter((r) => r.alive && r.side === f).length * 1.2; // people online fight for their side too
     const S = { red: str('red'), blue: str('blue') };
     const H = { red: this._hostileUnits('red'), blue: this._hostileUnits('blue') };
     const active = new Set(everyone);
@@ -4017,6 +4302,7 @@ export class EnemyManager {
         if (clear) { pos.x = x; pos.z = z; break search; }
       }
     }
+    this.world.confine?.(pos, 1.5); // waves arrive from far out: never outside the walls
     pos.y = this.world.heightAt(pos.x, pos.z);
     const look = this.mode === 'war' ? this.arena : this.listener;
     const facing = look.lengthSq() > 0 ? Math.atan2(look.x - pos.x, look.z - pos.z) : 0;
@@ -4055,10 +4341,11 @@ export class EnemyManager {
     this._enemies = this._enemies.filter((e) => !e.disposed);
 
     this._updateWaves(dt);
-    this.gore.update(dt);
+    this.gore.update(dt, this.listener);
     this.gibs.update(dt);
     this.healFx.update(dt);
     this.updateThrown(dt);
+    this._updateLitter(dt);
   }
 
   get enemies() { return this._enemies; }

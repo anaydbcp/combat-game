@@ -6,3 +6,16 @@ weapons/*.glb — from Quaternius' Modular/Medieval Weapons models (CC0 1.0, pub
   spear.glb  "Spear"              https://poly.pizza/m/fH1zmvjPNx
   bow.glb    "Wooden Bow"         https://poly.pizza/m/QnpqjLSKFU
   hammer.glb "Doublesided Hammer" https://poly.pizza/m/UIXvQ73DS1
+
+world/*.glb — the Fallen Kingdom courtyard, all by Quaternius (CC0 1.0, public domain), via poly.pizza:
+  ruins.glb       "Modular Ruins Pack" (walls, arches, columns, stag + fox statues, floors, trees, bushes, props)
+                                                    https://poly.pizza/m/F2LAK03B0r
+  horse.glb       "Horse Statue"                    https://poly.pizza/m/AK9CmjFnL6
+  rockM1/2/3.glb  "Rock Medium" (Stylized Nature)   https://poly.pizza/m/s1OJ3bBzqc  /KZdEP3uUpa  /JQxF95498B
+  pathSqW.glb     "Rock Path Square Wide"           https://poly.pizza/m/8wDmuvrSya
+  pathRdW.glb     "Rock Path Round Wide"            https://poly.pizza/m/mWb3XxOctl
+  pebble.glb      "Pebble Round"                    https://poly.pizza/m/kAMfq1uJUY
+  grassWispy.glb  "Grass Wispy"                     https://poly.pizza/m/Msr9zx66VU
+  clover.glb      "Clover"                          https://poly.pizza/m/IQ9NVyVpUw
+  fern.glb        "Fern"                            https://poly.pizza/m/jqcanvH7D6
+  dead3.glb       "Dead Tree"                       https://poly.pizza/m/Mcd2zYqyww

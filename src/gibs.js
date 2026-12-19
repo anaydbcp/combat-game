@@ -1,13 +1,73 @@
 // Gibs: a body blown apart. The skinned mesh is frozen in its current pose and cut along bone lines into parts
 // (head, chest, arms, legs...), the cut-open insides render as raw meat, and everything flies — with chunks of
-// meat, bone shards and a lot of blood. Pieces stay where they land (part of the scene).
+// meat, bone shards and a lot of blood. Pieces lie where they land for a while, then sink into the ground and are
+// gone (nothing piles up). Also here: the sink-and-fade a dead fighter's body goes through (you, players online).
 import * as THREE from 'three';
-import { snapshotSkinned } from './gore.js';
+import { snapshotSkinned, forgetStainable } from './gore.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
 const MAX_CHUNKS = 600;
+// how long pieces lie there before they go, and how long the going takes (seconds from the blast)
+const PART_HOLD = 10, CHUNK_HOLD = 7, PIECE_SINK = 2.5;
+// a dead body: lies there BODY_HOLD s, then sinks BODY_DEPTH m into the ground over BODY_SINK s, fading out
+export const BODY_HOLD = 10, BODY_SINK = 3.5, BODY_DEPTH = 0.7;
 const rand = (a, b) => a + Math.random() * (b - a);
+const smooth = (k) => k * k * (3 - 2 * k);
 const _v = new THREE.Vector3(), _q = new THREE.Quaternion();
+
+// Turns everything under `root` see-through (on copies of the materials, so nothing shared fades with it), and back.
+export class BodyFade {
+  constructor(root) {
+    this.list = [];
+    root.traverse((o) => {
+      if (!(o.isMesh || o.isPoints) || !o.material) return;
+      const orig = o.material, mats = Array.isArray(orig) ? orig : [orig];
+      const clones = mats.map((m) => {
+        const c = m.clone();
+        // (a shader tweak set on the material itself doesn't come along with clone())
+        if (Object.hasOwn(m, 'onBeforeCompile')) c.onBeforeCompile = m.onBeforeCompile;
+        if (Object.hasOwn(m, 'customProgramCacheKey')) c.customProgramCacheKey = m.customProgramCacheKey;
+        c.transparent = true;
+        return [c, m.opacity ?? 1];
+      });
+      o.material = Array.isArray(orig) ? clones.map((c) => c[0]) : clones[0][0];
+      this.list.push({ o, orig, clones, shadow: o.castShadow });
+      o.castShadow = false;
+    });
+  }
+  set(k) { for (const { clones } of this.list) for (const [c, op] of clones) c.opacity = op * k; }
+  restore() {
+    for (const { o, orig, clones, shadow } of this.list) { o.material = orig; o.castShadow = shadow; for (const [c] of clones) c.dispose(); }
+    this.list = [];
+  }
+}
+
+// One dead body's timeline: held for BODY_HOLD s, then fading out over BODY_SINK s. step() returns how far along
+// the going is (0..1); `depth` is how deep the caller should have sunk it by now. done: gone (materials put back,
+// the caller hides it). reset(): whole again (respawn).
+export class CorpseFade {
+  constructor() { this.t = 0; this.fade = null; this.done = false; this.depth = 0; }
+  step(dt, root) {
+    if (this.done) return 1;
+    this.t += dt;
+    const k = THREE.MathUtils.clamp((this.t - BODY_HOLD) / BODY_SINK, 0, 1);
+    if (k <= 0) return 0;
+    this.fade ??= new BodyFade(root);
+    this.fade.set(1 - k);
+    this.depth = BODY_DEPTH * smooth(k);
+    if (k >= 1) { this.done = true; this.fade.restore(); this.fade = null; }
+    return k;
+  }
+  reset() { this.fade?.restore(); this.fade = null; this.t = 0; this.done = false; this.depth = 0; }
+}
+
+// A body posed from elsewhere (another player online: their own client sinks it and the snapshots carry that): it
+// fades out on the same clock while they're dead and is hidden once gone; alive again, it's whole again.
+export function fadeDeadBody(o, dead, dt) {
+  if (!dead) { if (o.corpse) { o.corpse.reset(); o.corpse = null; } return; }
+  o.corpse ??= new CorpseFade();
+  if (o.corpse.step(dt, o.root) >= 1) o.root.visible = false;
+}
 
 // Every bone maps to the part it ends up in (walking up the hierarchy to the first named one).
 const PART_OF = {
@@ -91,9 +151,11 @@ export class Gibs {
       }
     });
 
-    const matCache = new Map();
-    const matFor = (src) => { if (!matCache.has(src)) matCache.set(src, gibMaterial(src)); return matCache.get(src); };
     for (const [, list] of parts) {
+      // each part its own materials (it fades out on its own) and geometry: both thrown away when it's gone
+      const matCache = new Map();
+      const matFor = (src) => { if (!matCache.has(src)) matCache.set(src, gibMaterial(src)); return matCache.get(src); };
+      const geos = [];
       // one group per part (one mesh per source material), centred on the part's centroid
       const all = list.flatMap((b) => b.tris);
       if (all.length < 9) continue;
@@ -112,6 +174,7 @@ export class Gibs {
         const geo = new THREE.BufferGeometry();
         geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
         geo.computeVertexNormals();
+        geos.push(geo);
         const m = new THREE.Mesh(geo, matFor(b.mesh.material));
         m.castShadow = true; m.receiveShadow = true;
         g.add(m);
@@ -121,7 +184,8 @@ export class Gibs {
       const out = c.clone().sub(center); out.y = Math.max(out.y, 0) * 0.5; if (out.lengthSq() < 1e-4) out.set(rand(-1, 1), 0, rand(-1, 1));
       out.normalize();
       const v = out.multiplyScalar(rand(2.5, 6) * power).addScaledVector(flatDir, rand(1, 4) * power).addScaledVector(UP, rand(2.5, 6.5) * power);
-      this.add(g, v, { radius: Math.min(0.3, r * 0.55), spin: rand(4, 14), bleed: true, contact: Math.min(0.12, r * 0.35) });
+      this.add(g, v, { radius: Math.min(0.3, r * 0.55), spin: rand(4, 14), bleed: true, contact: Math.min(0.12, r * 0.35),
+        own: { geos, mats: [...matCache.values()] }, size: r });
     }
 
     // meat and bone
@@ -133,7 +197,7 @@ export class Gibs {
       m.castShadow = true;
       this.scene.add(m);
       const v = new THREE.Vector3(rand(-1, 1), rand(0.4, 1.6), rand(-1, 1)).normalize().multiplyScalar(rand(3, 9) * power).addScaledVector(flatDir, rand(0, 3));
-      this.add(m, v, { radius: s, spin: rand(6, 20), bleed: i % 3 === 0, contact: s * 0.6, chunk: true });
+      this.add(m, v, { radius: s, spin: rand(6, 20), bleed: i % 3 === 0, contact: s * 0.6, chunk: true, size: s * 1.4 });
     }
     for (let i = 0; i < 10; i++) {
       const m = new THREE.Mesh(shardGeo, boneMat);
@@ -141,7 +205,7 @@ export class Gibs {
       m.position.copy(center).add(_v.set(rand(-0.2, 0.2), rand(-0.2, 0.5), rand(-0.2, 0.2)));
       this.scene.add(m);
       const v = new THREE.Vector3(rand(-1, 1), rand(0.3, 1.5), rand(-1, 1)).normalize().multiplyScalar(rand(4, 10) * power);
-      this.add(m, v, { radius: 0.03, spin: rand(10, 25), contact: 0.01, chunk: true });
+      this.add(m, v, { radius: 0.03, spin: rand(10, 25), contact: 0.01, chunk: true, size: 0.09 });
     }
 
     // the blood
@@ -162,22 +226,53 @@ export class Gibs {
   }
 
   // Throw an existing object (a dropped weapon) as a piece. flat: it settles lying flat.
-  add(obj, vel, { radius = 0.1, spin = 6, bleed = false, contact = 0.05, flat = false, chunk = false } = {}) {
+  // own: { geos, mats } made for this piece alone (disposed when it's gone; anything else is shared and is left be).
+  // size: about how far it reaches from its middle (how deep it has to sink to be out of sight).
+  add(obj, vel, { radius = 0.1, spin = 6, bleed = false, contact = 0.05, flat = false, chunk = false, own = null, size = 0.5 } = {}) {
     this.scene.attach(obj);
-    // body parts and weapons stay for good; past a few hundred, the oldest little meat/bone chunks are cleared away
+    // everything goes in time (see _expire); past a few hundred, the oldest little meat/bone chunks go at once
     if (chunk && (this.chunks = (this.chunks ?? 0) + 1) > MAX_CHUNKS) {
       const i = this.pieces.findIndex((p) => p.chunk && p.settled);
-      if (i >= 0) { this.pieces[i].obj.removeFromParent(); this.pieces.splice(i, 1); this.chunks--; }
+      if (i >= 0) { this._remove(this.pieces[i]); this.pieces.splice(i, 1); }
     }
     this.pieces.push({
-      obj, vel: vel.clone(), radius, contact, flat, bleed, chunk, dripT: 0, age: 0, bounces: 0, settled: false,
+      obj, vel: vel.clone(), radius, contact, flat, bleed, chunk, own, dripT: 0, age: 0, bounces: 0, settled: false,
       axis: new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize(), spin,
+      life: 0, hold: (chunk ? CHUNK_HOLD : PART_HOLD) * rand(0.9, 1.1), depth: size + 0.15, sunk: 0, fading: false,
     });
+  }
+
+  // Out of the scene for good; what was made for it alone is freed.
+  _remove(p) {
+    p.obj.removeFromParent();
+    forgetStainable(p.obj); // (a weapon that flew off: nothing to stain any more)
+    if (p.chunk) this.chunks--;
+    for (const g of p.own?.geos ?? []) g.dispose();
+    for (const m of p.own?.mats ?? []) m.dispose();
+  }
+
+  // A piece that has lain long enough sinks into the ground (a body part fading out as it goes). true: gone.
+  _expire(p, dt) {
+    const k = Math.min(1, (p.life - p.hold) / PIECE_SINK);
+    const d = p.depth * smooth(k);
+    p.obj.position.y -= d - p.sunk;
+    p.sunk = d;
+    if (p.own && !p.fading) {
+      p.fading = true;
+      p.obj.traverse((o) => { if (o.isMesh) o.castShadow = false; });
+      for (const m of p.own.mats) { m.transparent = true; m.needsUpdate = true; }
+    }
+    if (p.own) for (const m of p.own.mats) m.opacity = 1 - k;
+    p.obj.updateMatrixWorld(true);
+    return k >= 1;
   }
 
   update(dt) {
     const w = this.world;
+    let gone = false;
     for (const p of this.pieces) {
+      p.life += dt;
+      if (p.life > p.hold) { if (this._expire(p, dt)) { this._remove(p); p.removed = gone = true; } continue; }
       if (p.settled) continue;
       const o = p.obj;
       p.age += dt;
@@ -229,5 +324,6 @@ export class Gibs {
       if (o.position.y <= g + 0.001 && p.vel.y === 0) { p.vel.x *= Math.exp(-dt * 6); p.vel.z *= Math.exp(-dt * 6); }
       o.updateMatrixWorld(true);
     }
+    if (gone) this.pieces = this.pieces.filter((p) => !p.removed);
   }
 }
