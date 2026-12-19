@@ -102,9 +102,16 @@ partyEl.innerHTML = `
     <button id="launchWar">LAUNCH FACTION WAR</button>
   </div>
   <div class="row" id="rulesRow"><div class="plabel">RULES</div>
-    <div class="opts" id="ruleOpts"><button data-rule="friendlyFire"></button><button data-rule="respawn"></button><button data-rule="toughness"></button></div></div>
+    <div class="opts" id="ruleOpts"><button data-rule="friendlyFire"></button><button data-rule="respawn"></button></div></div>
+  <div id="toughBlock">
+    <div class="tTitle">TOUGHNESS <span>how much a hit hurts · FRAGILE takes more, VERY TOUGH about 5x less</span></div>
+    <div class="row"><div class="plabel">PLAYERS</div><div class="opts toughOpts" data-tough="players"></div></div>
+    <div class="row"><div class="plabel" id="aiToughLabel">ENEMIES</div><div class="opts toughOpts" data-tough="ai"></div></div>
+    <div id="toughEach"></div>
+    <div class="pnote" id="toughNote"></div>
+  </div>
   <div class="pnote"></div>`;
-const partyNote = partyEl.querySelector('.pnote:not(#netNote)');
+const partyNote = partyEl.querySelector('.pnote:not(#netNote):not(#toughNote)');
 const netNote = partyEl.querySelector('#netNote');
 const netEl = Object.fromEntries(['netHost', 'netCode', 'netJoin', 'netCopy', 'netLeave', 'nameIn'].map((id) => [id, partyEl.querySelector('#' + id)]));
 netEl.nameIn.value = mp.name;
@@ -231,13 +238,50 @@ partyEl.querySelector('#launchWar').addEventListener('click', (e) => {
 const TOUGH_ORDER = Object.keys(TOUGHNESS);
 partyEl.querySelectorAll('[data-rule]').forEach((b) => b.addEventListener('click', (e) => {
   e.stopPropagation();
-  const R = mp.rules, k = b.dataset.rule, next = (t) => TOUGH_ORDER[(TOUGH_ORDER.indexOf(t) + 1) % TOUGH_ORDER.length];
-  if (!mp.active && mp.net.status !== 'connecting' && k === 'toughness') mp.setSoloToughness(next(mp.soloToughness)); // alone: yours
-  else if (!mp.isHost || !mp.active) return;
-  else if (k === 'toughness') R.toughness = next(R.toughness);
-  else R[k] = !R[k];
-  mp.applyToughness(); mp.publishRules(); renderParty();
+  const R = mp.rules, k = b.dataset.rule;
+  if (!mp.isHost || !mp.active) return;
+  R[k] = !R[k];
+  mp.publishRules(); renderParty();
 }));
+// Toughness: everyone's (PLAYERS), the AI's, and online each player's own (the host sets them all; alone, yours).
+// Picking PLAYERS sets everyone (clears the one-offs); a player's own row then sets just them.
+const toughChips = (el, attrs) => {
+  el.innerHTML = TOUGH_ORDER.map((t) => `<button data-tval="${t}" ${attrs}>${t}</button>`).join('');
+};
+partyEl.querySelectorAll('.toughOpts').forEach((el) => toughChips(el, `data-tfor="${el.dataset.tough}"`));
+const canTune = () => mp.isHost || (!mp.active && mp.net.status !== 'connecting');
+partyEl.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-tval]');
+  if (!b) return;
+  e.stopPropagation();
+  if (!canTune()) return;
+  const t = b.dataset.tval, who = b.dataset.tfor, R = mp.rules;
+  if (!mp.active) { if (who === 'ai') mp.setSoloAiToughness(t); else mp.setSoloToughness(t); }
+  else if (who === 'players') { R.toughness = t; R.tough = {}; }
+  else if (who === 'ai') R.aiToughness = t;
+  else { R.tough = { ...R.tough }; if (t === R.toughness) delete R.tough[who]; else R.tough[who] = t; } // one player
+  mp.applyToughness(); mp.publishRules(); renderParty();
+});
+function renderTough() {
+  const $ = (q) => partyEl.querySelector(q), R = mp.rules, online = mp.active, tune = canTune();
+  const players = online ? R.toughness : mp.soloToughness;
+  for (const b of partyEl.querySelectorAll('[data-tfor="players"]')) b.classList.toggle('on', b.dataset.tval === players);
+  for (const b of partyEl.querySelectorAll('[data-tfor="ai"]')) b.classList.toggle('on', b.dataset.tval === mp.aiToughness);
+  for (const el of partyEl.querySelectorAll('.toughOpts')) el.classList.toggle('locked', !tune);
+  $('#aiToughLabel').textContent = enemies.mode === 'war' || warSetup ? 'AI' : 'ENEMIES';
+  // online, the host gets a row per person
+  const people = online && mp.isHost ? [{ id: mp.net.id, name: mp.name + ' (YOU)' }, ...[...mp.avatars.entries()].map(([id, r]) => ({ id, name: r.name || 'FIGHTER' }))] : [];
+  const key = people.map((p) => p.id + p.name + mp.toughnessOf(p.id)).join('|') + players;
+  const each = $('#toughEach');
+  if (each.dataset.key !== key) {
+    each.dataset.key = key;
+    each.innerHTML = people.length > 1 ? people.map((p) => `
+      <div class="row each"><div class="plabel pname" title="${p.name}">${p.name.replace(/[<>&"]/g, '')}</div>
+        <div class="opts">${TOUGH_ORDER.map((t) => `<button data-tval="${t}" data-tfor="${p.id}" class="${mp.toughnessOf(p.id) === t ? 'on' : ''}${R.tough?.[p.id] ? ' own' : ''}">${t}</button>`).join('')}</div></div>`).join('') : '';
+  }
+  $('#toughNote').textContent = online && !mp.isHost ? `set by the host · you: ${mp.toughness} · ${enemies.mode === 'war' ? 'AI' : 'enemies'}: ${mp.aiToughness}`
+    : people.length > 1 ? 'each player below: their own toughness (PLAYERS above sets everyone)' : '';
+}
 function renderParty() {
   const war = enemies.mode === 'war', pvp = enemies.mode === 'pvp';
   const st = mp.net.status, inRoom = st === 'online' || st === 'connecting', host = mp.isHost && st === 'online', client = mp.isClient;
@@ -247,7 +291,7 @@ function renderParty() {
   show(netEl.netCopy, st === 'online'); show(netEl.netLeave, inRoom);
   netEl.netLeave.textContent = st === 'connecting' ? 'CANCEL' : 'LEAVE';
   const R = mp.rules;
-  const ruleText = `${R.friendlyFire ? 'friendly fire on' : 'no friendly fire'} · ${R.respawn ? 'respawns' : 'no respawns'} · toughness ${R.toughness.toLowerCase()}`;
+  const ruleText = `${R.friendlyFire ? 'friendly fire on' : 'no friendly fire'} · ${R.respawn ? 'respawns' : 'no respawns'} · your toughness ${mp.toughness.toLowerCase()}`;
   netNote.textContent = st === 'connecting' ? (mp.net.isHost ? 'opening a room…' : `joining ${mp.net.code}…`)
     : st === 'error' ? `couldn't connect: ${mp.net.error}`
     : st === 'online' ? `ROOM ${mp.net.code} · ${mp.playerCount === 1 ? 'just you so far: send the invite link' : `${mp.playerCount} fighters`}`
@@ -259,13 +303,14 @@ function renderParty() {
   show($('#modeRow'), !locked);
   show($('[data-mode="pvp"]'), mp.active);
   $('[data-mode="fight"]').textContent = mp.active ? 'CO-OP' : 'FIGHT THEM';
-  show($('#rulesRow'), host || !inRoom); // alone you set your own toughness; online the host sets the rules
+  show($('#rulesRow'), host);
   show($('[data-rule="friendlyFire"]'), host); show($('[data-rule="respawn"]'), host);
   if (host) {
     $('[data-rule="friendlyFire"]').textContent = `FRIENDLY FIRE: ${R.friendlyFire ? 'ON' : 'OFF'}`;
     $('[data-rule="respawn"]').textContent = `RESPAWNS: ${R.respawn ? 'ON' : 'OFF'}`;
   }
-  $('[data-rule="toughness"]').textContent = `TOUGHNESS: ${mp.toughness}`;
+  show($('#ruleOpts').parentElement, host); // friendly fire and respawns are online rules
+  renderTough();
   const setup = !war && (client ? R.lobby === 'war' : warSetup); // setting a war up, not fought yet
   partyEl.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === (warSetup ? 'war' : enemies.mode)));
   partyEl.querySelectorAll('[data-side]').forEach((b) => b.classList.toggle('on', b.dataset.side === enemies.playerSide));

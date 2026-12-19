@@ -539,3 +539,14 @@ Order = most fun first (user's call: new weapons, bandaging, enemy behaviour fir
   pain, 2 blows landing). Per tier: REACH 20/45/80 m, PER_SEC 6/7/14 of one kind, skipped once BUSY 14/24/40 placed
   sounds are playing (a blow within 8 m always plays). HRTF only within 10 m, equal-power beyond. Same battle after:
   ~18 panners + ~115 sources a second. The context also resumes itself if the browser suspends it (setListener).
+
+### Toughness split: players vs AI, and per player online (2026-12-18, user request)
+- User: wants to play with someone less experienced: players tough, enemies fragile, and individual players set apart.
+- TOUGHNESS (multiplayer.js) now FRAGILE 1.6 / NORMAL 1 / TOUGH 0.45 / VERY TOUGH 0.22 (x damage taken);
+  `toughBleed(name)`: FRAGILE 1.35, NORMAL 1, tougher 0.3 (PVP_BLEED).
+- Menu block TOUGHNESS: PLAYERS (alone: yours, saved combat.toughness; online: rules.toughness for everyone, clears
+  overrides), ENEMIES / AI (alone: combat.aiToughness; online: rules.aiToughness), and online the host gets a row per
+  person (rules.tough[peerId] overrides; picking the same as PLAYERS removes it). Clients see their own value in a note.
+- AI toughness: `EnemyManager.toughScale` (set by mp.applyToughness every frame) scales trauma / bleed / arterial in
+  Enemy.receiveHit; blows that are lethal anyway (skull etc.) stay lethal. Only matters where the AI lives (alone / host).
+- This is a stat setting the user asked for explicitly; WEAK / STRONG AI still never changes stats (decisions only).

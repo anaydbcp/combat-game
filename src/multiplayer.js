@@ -24,10 +24,14 @@ const PUBLIC_URL = import.meta.env.VITE_PUBLIC_URL || 'https://anaydbcp.github.i
 
 // Toughness: how much of a blow's damage lands on a player (AI or player blows; the host picks online, you alone).
 // Enemies themselves are never affected.
-export const TOUGHNESS = { NORMAL: 1, TOUGH: 0.45, 'VERY TOUGH': 0.22 };
+export const TOUGHNESS = { FRAGILE: 1.6, NORMAL: 1, TOUGH: 0.45, 'VERY TOUGH': 0.22 }; // x damage taken
+// x bleeding that goes with each toughness (anything tougher than NORMAL bleeds at PVP_BLEED)
+export const toughBleed = (name) => { const s = TOUGHNESS[name] ?? 1; return s > 1 ? 1.35 : s === 1 ? 1 : PVP_BLEED; };
 export const PVP_BLEED = 0.3;   // x bleeding from wounds (with any toughness but NORMAL)
 export const DUEL_REGEN = 2.5;  // x blood regeneration in a duel
-export const DEFAULT_RULES = { mode: 'fight', friendlyFire: false, respawn: true, toughness: 'VERY TOUGH', lobby: null }; // lobby: 'war' while the host sets a war up
+// toughness: every player's (tough: per-player overrides by peer id); aiToughness: the host's AI soldiers'.
+// lobby: 'war' while the host sets a war up.
+export const DEFAULT_RULES = { mode: 'fight', friendlyFire: false, respawn: true, toughness: 'VERY TOUGH', tough: {}, aiToughness: 'NORMAL', lobby: null };
 
 const SEND_RATE = 1 / 20;
 const ENEMY_RATE = 1 / 12;
@@ -424,6 +428,7 @@ export class Multiplayer {
     this.name = localStorage.getItem('combat.name') || `FIGHTER ${Math.floor(Math.random() * 90 + 10)}`;
     // your toughness when playing alone (online the host's rules.toughness decides)
     this.soloToughness = TOUGHNESS[localStorage.getItem('combat.toughness')] ? localStorage.getItem('combat.toughness') : 'NORMAL';
+    this.soloAiToughness = TOUGHNESS[localStorage.getItem('combat.aiToughness')] ? localStorage.getItem('combat.aiToughness') : 'NORMAL';
     this.onChange = null;       // menu re-render
     this.onRules = null;        // (rules, reset) => the game switches mode / starts over
     this.template = null;
@@ -509,13 +514,19 @@ export class Multiplayer {
     if (!s || s === 'spectate') return false;
     return this.rules.mode === 'fight' || r.side === s;
   }
-  // How tough the local fighter is against every blow (AI or player): the host's rule online, your own choice alone.
-  get toughness() { return this.active ? this.rules.toughness : this.soloToughness; }
+  // How tough the local fighter is against every blow (AI or player): online the host's rule (everyone's, or the one
+  // the host set for you), alone your own choice. aiToughness: the same for the AI (the host's / yours alone).
+  get toughness() { return this.active ? this.toughnessOf(this.net.id) : this.soloToughness; }
+  toughnessOf(id) { return this.rules.tough?.[id] ?? this.rules.toughness; }
+  get aiToughness() { return this.active ? this.rules.aiToughness ?? 'NORMAL' : this.soloAiToughness; }
   setSoloToughness(t) { this.soloToughness = t; localStorage.setItem('combat.toughness', t); }
+  setSoloAiToughness(t) { this.soloAiToughness = t; localStorage.setItem('combat.aiToughness', t); }
   applyToughness() {
-    const scale = TOUGHNESS[this.toughness] ?? 1;
-    this.player.damageScale = scale;
-    this.player.bleedScale = scale >= 1 ? 1 : PVP_BLEED;
+    const t = this.toughness;
+    this.player.damageScale = TOUGHNESS[t] ?? 1;
+    this.player.bleedScale = toughBleed(t);
+    const a = this.aiToughness; // only matters where the AI really lives (alone, or the host)
+    this.enemies.toughScale = { dmg: TOUGHNESS[a] ?? 1, bleed: toughBleed(a) };
   }
 
   setName(n) {

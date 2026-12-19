@@ -2456,8 +2456,11 @@ export class Enemy {
 
     const wasAlive = this.alive;
     let dmg = { trauma: 0, bleed: 0, arterial: 0, organ: null };
-    if (this.alive) dmg = this._assess(hit, type, dir, power, surf, force);
-    else {
+    if (this.alive) {
+      dmg = this._assess(hit, type, dir, power, surf, force);
+      const ts = this.mgr.toughScale; // the AI's toughness (menu): lethal blows stay lethal
+      if (ts && !dmg.lethal) { dmg.trauma *= ts.dmg; dmg.bleed *= ts.bleed; dmg.arterial *= ts.bleed; }
+    } else {
       const base = DAMAGE[type]?.[hit.zone] ?? [6, 0.004];
       dmg.bleed = base[1] * 0.5;
     }
