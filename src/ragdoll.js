@@ -240,6 +240,14 @@ export class Ragdoll {
       if (push) _a.addScaledVector(push, PARTS[i][4]);
       this.o[i].copy(p[i]).addScaledVector(_a, -H);
     }
+    // The drive chases a clip (the Death clip, restarted from its first, standing frame). A body that isn't on its
+    // feet (lying, getting up, kneeling: knocked down again, or killed on the way up) would be yanked upright at tens
+    // of m/s and thrown back down: it goes limp from where it is instead.
+    if (drive > 0) {
+      const standH = rest[I.head].y - Math.min(rest[I.toeL].y, rest[I.toeR].y);
+      const headH = p[I.head].y - this.host.groundAt(p[I.head].x, p[I.head].z);
+      if (headH < 0.8 * standH) drive = 0;
+    }
     this.drive = drive; this.driveHold = driveHold; this.driveFade = Math.max(1e-3, driveFade);
     this.t = 0; this.acc = 0; this.stillT = 0; this.asleep = false; this.airT = 0;
     this.follow = follow; this.followOff = null;
@@ -504,9 +512,10 @@ export class Ragdoll {
   }
 
   // ---- getting up: blend from the body as it lies into the animation (the Death clip played backwards) ----
-  beginRecover(dur = 0.45) {
+  // turn: false keeps the fighter facing the way it is (only shifted onto the body): for getting up into a roll.
+  beginRecover(dur = 0.45, { turn = true } = {}) {
     if (!this.active) return;
-    this.recover = { t: 0, dur, aligned: false };
+    this.recover = { t: 0, dur, aligned: false, turn };
   }
   _recoverStep(dt) {
     const rc = this.recover, root = this.host.root;
@@ -520,7 +529,7 @@ export class Ragdoll {
       const yawF = Math.atan2(fhd.x - fh.x, fhd.z - fh.z), yawA = Math.atan2(ahd.x - ah.x, ahd.z - ah.z);
       let dy = yawF - yawA;
       dy = Math.atan2(Math.sin(dy), Math.cos(dy));
-      this.host.turn?.(dy);
+      if (rc.turn) this.host.turn?.(dy);
       root.updateMatrixWorld(true);
       ah.setFromMatrixPosition(this.bones.Hips.matrixWorld);
       root.position.x += fh.x - ah.x; root.position.z += fh.z - ah.z;

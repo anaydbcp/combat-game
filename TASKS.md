@@ -30,7 +30,7 @@ Order = most fun first (user's call: new weapons, bandaging, enemy behaviour fir
   - RMB = throw, huge windup. A hit launches the enemy; if they slam onto the floor they literally explode
     into chunks/parts (shards everywhere).
 
-## [~] 3. Bandaging (player + enemies) — player part done 2026-12-17; enemy healing done 2026-12-18; plucking still to do
+## [x] 3. Bandaging (player + enemies) — player part 2026-12-17; enemy healing 2026-12-18; plucking 2026-12-19 (done)
 - E = bandage: player kneels, animated wrapping, physical bandages appear on the wounded body parts.
   Stops all bleeding and speeds up passive regen until wounded again (fight indefinitely if disciplined).
 - Enemies bandage too: poor success on themselves, better on each other. They sit with weakened friends and
@@ -44,7 +44,7 @@ Order = most fun first (user's call: new weapons, bandaging, enemy behaviour fir
 - Seamless wave system: nicer spawn-in effect; when only a couple are left the next wave starts arriving.
 - Kill and death counters on the HUD.
 
-## [ ] 5. Getting stabbed, escapes, enemy dual-wield, sword pickup
+## [x] 5. Getting stabbed, escapes, enemy dual-wield, sword pickup (done 2026-12-19)
 - Player stabbed: falls to their knees, enemy holds the blade; enemy then pulls the sword out or kicks; either way
   player ends on the ground. On the ground: Space = get up, C = roll away (picks the best escape path, gets up
   running). If the enemy's sword stays in you, you can still run (weak, no weapon) to get away and pull it out.
@@ -169,6 +169,36 @@ Order = most fun first (user's call: new weapons, bandaging, enemy behaviour fir
 ### Task 3 follow-up (2026-12-17)
 - User: hide the bandage meshes for now — the function (bleeding stops, regen boost) and the green particles stay.
   `makeBandageFor(job)` / `createBandage` (tight wrap from the skinned surface) are kept, just not called.
+
+### Task 3 remainder — plucking (2026-12-19)
+- Something left in a living enemy (not held by you, not nailed to a wall) gets pulled out. enemy.js: `mgr.stuckIn(e)` returns
+  an item for the player's sword left in them (`player.lodged`, not held) or a spear in them (your `spearOut` or a war-thrown
+  one in `mgr.thrown`, mode 'body'): pose() / entry() / len / grabAlong() / setSlide(s) / finish(pullDir) / valid().
+- `_assignPluck` (every 0.5 s, from `_assignRoles` right after `_assignCare`): after PLUCK_WAIT 0.7–2 s (x (1 + weakness)) a
+  sword they can get a hand to (hilt not behind them, `_canReachStuck`) = self-pluck (`ai.pluck` kind 'self'). Anything else
+  (spears always, a sword in the back, someone lying down with it in them) = the nearest free teammate within PLUCK_HELP_R
+  12 m whose nearest hostile is > 4.1 m away (kind 'help'; the one it's in = 'patient', holds still, and if they're down
+  they stay down until it's out). Helpers/patients drop out of role assignment. A helper aborts if a hostile gets within
+  PLUCK_ABORT 2.6 m before starting; a hit on helper or patient ends it; retry after 1.2–2.5 s.
+- The pull is an `attack` of kind 'pluck' (`_startPluck` / `_pluckTick` / `_pluckPose`), PLUCK_SELF_TIME 1.5 s,
+  PLUCK_HELP_TIME 1.75 s: reach (0–0.3), hand closed + strain, hilt trembling (to 0.5), rip along itself (to 0.7), recover.
+  One-handed: left hand (right if a bow's in the left); the other hand keeps their own weapon low and out to the side
+  (PLUCK_CARRY; lower when kneeling). The model's arms are short (~0.41 m shoulder to wrist), so a self-pluck grabs the
+  BLADE as near the hilt as the arm reaches (`_selfGrab`); helpers take the hilt / the shaft just outside the body.
+- Helpers stand at the free end of it with it by their pulling hand and walk back as it comes. A spear standing up out of
+  someone on their back (`J.steep`) = kneel at their side and pull straight up. Stuck short of the spot for 2 s (a wall,
+  the map edge) = pull from where they are.
+- Out: `e.release(pullDir)` (both holes gush, stagger) + trauma (self 7, helped 4). Your sword: `player.swordPluckedOut()`
+  drops it on the ground under where it came out (a 0.38 s fall from the hand, `swordLoose.fall`); pick it up as usual.
+  Spears are let go `harmless` and clatter down (yours to pick up, or the thrower's to fetch).
+- You grabbing your sword mid-pluck (L.held) cancels theirs; you win.
+- sim (dev console): `sim.leaveSword(e, 'front'|'back')`, `sim.spearIn(e)`, `sim.stuck()` (impaled / pluck job per enemy).
+- Tested: self-pluck from the front (blade-grab, sword drops, enemy fights on); teammate pulls a spear out of someone
+  lying down (kneels beside, pulls up, spear drops); teammate pulls a sword out of someone's back; you retrieving
+  mid-pluck; a 6-enemy fight with a sword + a spear left in two of them: both came out, no console errors.
+- Not done / ideas: plucked swords are dropped, not wielded (task 5's dual-wield picks this up: "a second sword pulled
+  from themselves / yanked out of a teammate"); helpers don't take a spear for themselves; enemies don't pluck out of the
+  player (that's R / E for you); remote players' blades in enemies (online) aren't plucked.
 
 ### Task 4 log — 2026-12-17
 - Party sizes: PARTY_SIZES = 1,2,3,4,5,6,8,10,12,15,20 (MAX_PARTY 20) in the Esc menu.
@@ -550,3 +580,16 @@ Order = most fun first (user's call: new weapons, bandaging, enemy behaviour fir
 - AI toughness: `EnemyManager.toughScale` (set by mp.applyToughness every frame) scales trauma / bleed / arterial in
   Enemy.receiveHit; blows that are lethal anyway (skull etc.) stay lethal. Only matters where the AI lives (alone / host).
 - This is a stat setting the user asked for explicitly; WEAK / STRONG AI still never changes stats (decisions only).
+
+### Task 5 log — getting stabbed, escapes, dual-wield, pickup (2026-12-19)
+- **Run through:** the enemy holding a stab in you lowers the blade with you as you sink to your knees (kneel pose on 'skewered' when not pinned). Then it kicks you off (blade stays in) or rips it out; either way you go down with `stay`, so you're on the ground.
+- **On the ground:** SPACE gets up as before. **C rolls away** (after 0.45 s): `escapeDir` tries 24 directions, avoiding walls, the map edge and foes, leaning toward your stick input. The roll starts partway through the clip (you're already low) with longer i-frames, and you come up *running* (`escapeRun` 0.8 s at sprint speed). With a blade still in you, you can run weak (3.0 / 4.3 m/s instead of 1.6), no weapon, and pull it out once clear. Costs 4 blood with a blade in you.
+- **Enemies on your sword fight back:** if you hold them 1.0–1.8 s (and they're not too weak, down or pinned) they act. **Rip** (40%): grab the blade with the left hand and slide themselves off it; you stagger back holding your sword. **Kick, keep it** (32%): boot you down, your sword stays in them (pluck it later, or they pull it and keep it). **Kick, it comes out** (28%): boot you down, your sword comes with you.
+- **Sword pickup:** with your sword away (stuck in someone, lost or taken), F (or LMB) near a fallen enemy's **sword** (not a spear, hammer or bow) takes it. Your old one stays where it was: left in the living body it was in (they can pull it out and keep it), or it sinks away.
+- **Enemy second swords:** a sword pulled out of themselves (yours or anyone's) is kept as a second sword. A swordless non-strong AI goes to pick up a loose sword (one lying on the ground, a dead man's, or yours if it was knocked out of your hands). If they take yours, the hint reads "THEY HAVE YOUR SWORD — TAKE ONE FROM THE FALLEN", and you get it back from their body once they're dead. The strong AI doesn't scavenge (decisions-only rule: it doesn't go shopping mid-fight).
+- **Two swords:** a mirrored guard (both blades up and splayed, `dual.js`). The second blade has its own hit window (`_attackHits` runs the blade check twice). Dual blocks, a passive parry chance (0.3), a wider block arc, and much higher block/react odds (1-(1-x)^2). Same damage per blade, no stat boosts. Attacks: double cuts, a **double thrust** (`dualStabCharged`), and a **scissor finisher** (`dualScissor`, belly height) when you're weak.
+- **Cut in half:** the double thrust skewers you. While held, there's a chance (0.45, more the lower your blood) it **tears both ways** (`_startTear`, ~0.34 s heave). The scissor finisher hitting the waist (or an arm at the waist) when blood ≤ 45 does the same. `Gibs.halve` splits the frozen body at the belly: the top half drops and rolls onto its back, the legs stand ~0.6 s then topple, and both cut ends pump blood in beats for ~3.5 s and then ooze, with guts, a spine nub, mist and a pool. Dead player (`player.halve`).
+- **Sim helpers:** `sim.runThrough(e, 'kick'|'tear'|null)`, `sim.impale(e, force, wait)` (force 'rip'|'kickKeep'|'kickOut'), `sim.dual(e)`, `sim.halve()`, `sim.floor()`.
+- **Tested in the browser (sim):** kneel and lowered blade; rip/kick → down; C roll away (5.5 → 12.7 m from the enemy, comes up at about 5.7 m/s); all three off-the-blade choices; pickup from a corpse with the old sword left in a live enemy; that enemy pulling it out → dual-wield; an enemy pulling *your* sword out of itself → you lose it → you get it back off its body; a swordless enemy scavenging a corpse's sword and stealing yours off the ground; dual guard pose; a dual fight (double cuts and double thrust seen); tear → halved; scissor finisher → halved 4 times out of 4; enemy halved for a look. No console errors. `npm run build` passes.
+- **Not done / ideas:** enemies can't be halved by the player (no player dual-wield); the dual-stab tear only applies to the player; the halves don't collide with walls (they only fall a short way, so it's fine in practice).
+

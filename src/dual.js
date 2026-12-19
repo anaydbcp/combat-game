@@ -91,3 +91,34 @@ export function dualThrow(startR, startL) {
   ];
   return { dual: true, duration: 0.85, active: [2, 2], activeL: [2, 2], keys: keys(startR), keysL: keys(startL) };
 }
+
+// Enemy two-sword thrust: both fists drawn back to the hips (a clear tell), then both points driven in together.
+// holdU: where it stops if they're through someone (held there, then torn apart or pulled / kicked off).
+export function dualStabCharged(startR, startL) {
+  const keys = (start) => [
+    { t: 0, ...clonePose(start) },
+    { t: 0.38, ...clonePose(DUAL_CHAMBER) },
+    { t: 0.46, ...clonePose(DUAL_CHAMBER) },
+    k(0.58, [0.13, 1.3, 0.58], [0.03, 0.0, 1], 0, 0.24),
+    k(0.72, [0.13, 1.29, 0.54], [0.03, -0.02, 1], 0, 0.2),
+    { t: 1, ...clonePose(DUAL_GUARD) },
+  ];
+  return { name: 'dual-stab', dual: true, duration: 1.05, active: [0.5, 0.68], activeL: [0.5, 0.68], holdU: 0.62, lunge: [0.46, 0.62, 2.6],
+    keys: keys(startR), keysL: keys(startL), power: 1 };
+}
+
+// The finisher: both blades out wide at the waist, then swept in together and crossed through the middle (a
+// scissor cut). Opens the belly right across: on someone already weak it cuts them in half.
+export function dualScissor(startR, startL) {
+  const keys = (start) => [
+    { t: 0, ...clonePose(start) },
+    k(0.34, [0.5, 1.24, 0.02], [0.75, 0.08, -0.65], -0.35, -0.1),   // drawn back wide at the side
+    k(0.44, [0.48, 1.22, 0.2], [0.9, 0.04, 0.4], -0.2, 0),
+    k(0.54, [0.2, 1.18, 0.5], [0.1, 0.02, 1], 0, 0.1),              // through the middle
+    k(0.64, [-0.12, 1.16, 0.42], [-0.85, 0, 0.5], 0.15, 0.12),      // and on across
+    k(0.8, [-0.05, 1.12, 0.32], [-0.8, -0.15, -0.1], 0.1, 0.08),
+    { t: 1, ...clonePose(DUAL_GUARD) },
+  ];
+  return { name: 'dual-scissor', dual: true, duration: 1.1, active: [0.44, 0.66], activeL: [0.46, 0.68], lunge: [0.36, 0.6, 2.8],
+    keys: keys(startR), keysL: keys(startL), power: 1, finisher: true };
+}

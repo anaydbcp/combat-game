@@ -9,8 +9,11 @@
 //   sim.press(key, ms) / sim.lmb(ms) / sim.rmb()       hold inputs
 //   sim.throwAt(e)                  a spear/hammer enemy throws at you now (then goes to fetch it); sim.thrown()
 //   sim.wound(zone) / sim.kneel()   get hurt / start seeing to your wounds (E); sim.explode() blows you apart
+//   sim.leaveSword(e, from)         run e through with your sword (from 'front' | 'back') and let go of it
+//   sim.spearIn(e)                  throw your spear into e (it lodges, they go down with it in them)
 //   sim.wait(ms), sim.status()
 import * as THREE from 'three';
+import { createSword } from './weapons.js';
 
 export function installSim(game) {
   const { player, enemies, input, cam } = game;
@@ -104,6 +107,65 @@ export function installSim(game) {
     kneel() { if (!player.canBandage) sim.wound(); player.setState('move'); player.startBandage(); return player.state; }, // E: see to your wounds
     explode() { player.explode(fwd().setY(-0.6), 1, enemies.gibs); return player.state; },
     thrown() { return (enemies.thrown ?? []).map((t) => `${t.kind}:${t.obj.mode}${t.obj.gone ? ' gone' : ''}`); },
+    // run e through with your sword and keep hold of it; force: what they do if you just stand there
+    // ('rip' | 'kickKeep' | 'kickOut'), wait: how long you can stand there first
+    impale(e, force = null, wait = 1) {
+      const r = sim.leaveSword(e, 'front', true);
+      if (r !== 'in them' || !e.impaled) return r;
+      e.impaled.force = force; e.impaled.dawdleMax = wait;
+      return 'held on your blade';
+    },
+    leaveSword(e, from = 'front', keep = false) {
+      if (player.lodged || player.swordAway) return 'sword already out';
+      player.setWeapon?.('sword');
+      const c = e.caps.find((k) => k.zone === 'chest') ?? e.caps[0];
+      const mid = c.pa.clone().lerp(c.pb, 0.5);
+      const ef = new THREE.Vector3(Math.sin(e.facing), 0, Math.cos(e.facing)).multiplyScalar(from === 'back' ? -1 : 1);
+      const a = mid.clone().addScaledVector(ef, 0.8);
+      const hit = e.segmentHit(a, mid, 0.03);
+      if (!hit) return 'no hit';
+      hit.enemy = e;
+      // stand where the thrust came from, facing it
+      player.position.set(a.x, player.position.y, a.z).addScaledVector(ef, 0.3);
+      player.facing = Math.atan2(-ef.x, -ef.z); player.targetFacing = player.facing;
+      player.root.rotation.y = player.facing; player.root.updateMatrixWorld(true);
+      player.beginImpale(hit, enemies);
+      if (keep) return 'in them';
+      player.letGoOfSword();
+      player.position.addScaledVector(ef, 1.6); // and step back
+      return 'left in them';
+    },
+    spearIn(e) {
+      if (player.spearOut) return 'spear already out';
+      const c = e.caps.find((k) => k.zone === 'chest') ?? e.caps[0];
+      const mid = c.pa.clone().lerp(c.pb, 0.5);
+      const from = player.position.clone().setY(mid.y);
+      const dir = mid.clone().sub(from).normalize();
+      player.spear.visible = true;
+      player.releaseSpear(game.world, { aimPoint: mid.clone().addScaledVector(dir, 0.5), enemies });
+      player.spearOut.throw(mid.clone().addScaledVector(dir, -1.6), dir.multiplyScalar(30));
+      return 'thrown';
+    },
+    // e (a sword fighter, AI 'normal') runs you through now: then holds you on it and decides (kick / rip / pin...).
+    // decide: force what they do with you ('kick' | 'rip' | 'tear' (two swords: halves you)).
+    runThrough(e, decide = null) {
+      const p = player;
+      e.position.copy(p.position).addScaledVector(fwd(), 1.15); e.position.y = game.world.heightAt(e.position.x, e.position.z);
+      e.facing = Math.atan2(p.position.x - e.position.x, p.position.z - e.position.z);
+      e.foe = p; e.root.rotation.y = e.facing; e.root.updateMatrixWorld(true);
+      e.nextMove = 'stab'; e._startAttack(1.15);
+      const a = e.attack;
+      a.t = a.active[0] * a.duration + 0.01; a.u = a.t / a.duration; a.swung = true;
+      const hit = p.body.fakeHit(p.position.clone().add(new THREE.Vector3(0, 1.0, 0)).addScaledVector(fwd(), 0.5), 'belly');
+      const res = p.receiveAttack({ type: 'stab', power: 1, from: e.position.clone(), hit, dir: fwd().negate(), attacker: e, skewer: true, blockable: false });
+      if (res === 'skewered') { a.hold = true; a.holdT = 0; a.done = true; if (decide) { a.decided = true; a.force = decide; } }
+      return res;
+    },
+    // give e a second sword (two-sword fighting)
+    dual(e) { const m = createSword(); game.scene.add(m); e.takeSword(m); return !!e.sword2; },
+    halve() { player.halve(right(), enemies.gibs, { from: player.position.clone().addScaledVector(fwd(), 1) }); return player.state; },
+    floor() { return enemies.looseSwords(true).map((it) => `${it.floor ? 'floor' : it.drop ? 'corpse' : 'yours'} ${it.pos.distanceTo(player.position).toFixed(1)}m`); },
+    stuck() { return enemies._enemies.map((e) => `${e.impaled ? 'IMP' : '-'} ${e.ai.pluck ? e.ai.pluck.kind + (e.ai.pluck.started ? '*' : '') : ''} ${e.attack?.kind ?? ''}`); },
     wait: sleep,
     status() {
       return {

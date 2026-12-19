@@ -449,7 +449,7 @@ function updateHud(dt) {
   let h = '';
   if (player.impaledBy && player.state !== 'dead' && player.state !== 'skewered' && player.state !== 'bandage') h = 'R — PULL THE BLADE OUT · E — SEE TO IT';
   else if (player.state === 'skewered') h = player.skewer?.pinned ? 'NAILED TO THE WALL' : '';
-  else if (player.state === 'down') h = player.down?.phase === 'fall' && player.stateTime > 1 ? 'MOVE TO GET UP' : '';
+  else if (player.state === 'down') h = player.down?.phase === 'fall' && player.stateTime > 0.6 ? 'SPACE — GET UP · C — ROLL AWAY' : '';
   else if (player.state === 'impaled') {
     const L = player.lodged;
     if (player.drive) h = '';
@@ -460,8 +460,10 @@ function updateHud(dt) {
   else if (player.state === 'bandage') h = player.bandage?.phase === 'rise' ? '' : 'MOVE TO STOP';
   else if (player.state === 'move' && player.pickupTarget) {
     const w = player.pickupTarget;
-    h = `${w === player.weapon ? 'LMB / F' : 'F'} — ${w === 'hammer' ? 'PICK UP YOUR HAMMER' : `TAKE YOUR ${w.toUpperCase()}`}`;
+    if (w === 'floorSword') h = `${player.weapon === 'sword' ? 'LMB / F' : 'F'} — TAKE THE SWORD`;
+    else h = `${w === player.weapon ? 'LMB / F' : 'F'} — ${w === 'hammer' ? 'PICK UP YOUR HAMMER' : `TAKE YOUR ${w.toUpperCase()}`}`;
   }
+  else if (player.weapon === 'sword' && player.swordGone) h = 'THEY HAVE YOUR SWORD — TAKE ONE FROM THE FALLEN';
   else if (player.weapon === 'sword' && player.swordAway) h = player.lodged?.wall && !player.lodged.enemy ? 'YOUR SWORD IS STUCK IN THE WALL' : player.lodged ? 'YOUR SWORD IS STUCK IN THEM' : 'YOUR SWORD IS ON THE GROUND';
   else if (player.weapon === 'spear' && player.spearAway) h = player.spearAwayText ?? '';
   else if (player.weapon === 'hammer' && player.hammerOut) h = player.hammerAwayText ?? '';

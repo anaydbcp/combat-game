@@ -225,6 +225,195 @@ export class Gibs {
     return center;
   }
 
+  // Cut in two at the waist (two blades torn out through the middle, or a scissor cut across it). The frozen body is
+  // split by a plane through the belly (arms go with the top, legs with the bottom): the top half drops and rolls
+  // over onto its back, the legs stand a moment and then topple; both cut ends pump blood for a few seconds.
+  // host: { root, bones (Hips, Abdomen, Chest...), skinned }. o: { y (cut height, default the belly),
+  // across (the cut's sideways direction), fall (which way the top goes) }.
+  halve(host, { y = null, across = null, fall = null } = {}) {
+    host.root.updateMatrixWorld(true);
+    const B = host.bones;
+    const hips = new THREE.Vector3().setFromMatrixPosition(B.Hips.matrixWorld);
+    const chest = new THREE.Vector3().setFromMatrixPosition((B.Chest ?? B.Abdomen).matrixWorld);
+    const up = chest.clone().sub(hips); if (up.lengthSq() < 1e-6) up.set(0, 1, 0); up.normalize();
+    const cut = B.Abdomen ? new THREE.Vector3().setFromMatrixPosition(B.Abdomen.matrixWorld) : hips.clone().lerp(chest, 0.4);
+    if (y != null) cut.addScaledVector(up, THREE.MathUtils.clamp((y - cut.y) / Math.max(0.3, up.y), -0.12, 0.12));
+    const meshes = host.skinned.filter((m) => m.visible && m.geometry?.attributes.position);
+    const snaps = snapshotSkinned(meshes);
+    const UPPER = new Set(['head', 'chest', 'upperArmL', 'upperArmR', 'forearmL', 'forearmR', 'handL', 'handR']);
+    const LOWER = new Set(['thighL', 'thighR', 'shinL', 'shinR', 'footL', 'footR']);
+    const halves = { upper: [], lower: [] }; // [{ mesh, tris }]
+    meshes.forEach((mesh, mi) => {
+      const snap = snaps[mi], geo = mesh.geometry;
+      const si = geo.attributes.skinIndex, sw = geo.attributes.skinWeight, boneList = mesh.skeleton?.bones;
+      const cache = new Map();
+      const partOf = (i) => {
+        if (!si || !boneList) return 'belly';
+        let best = 0, bw = -1;
+        for (let k = 0; k < 4; k++) {
+          const w = k === 0 ? sw.getX(i) : k === 1 ? sw.getY(i) : k === 2 ? sw.getZ(i) : sw.getW(i);
+          if (w > bw) { bw = w; best = k === 0 ? si.getX(i) : k === 1 ? si.getY(i) : k === 2 ? si.getZ(i) : si.getW(i); }
+        }
+        const bone = boneList[best];
+        if (cache.has(bone)) return cache.get(bone);
+        let b = bone, p = null;
+        while (b && !p) { p = PART_OF[b.name] ?? null; b = b.parent; }
+        cache.set(bone, p ?? 'belly');
+        return p ?? 'belly';
+      };
+      const idx = snap.index, P = snap.pos;
+      const lists = { upper: null, lower: null };
+      for (let t = 0; t + 2 < idx.length; t += 3) {
+        const a = idx[t], b = idx[t + 1], c = idx[t + 2];
+        const part = partOf(a);
+        let side;
+        if (UPPER.has(part)) side = 'upper';
+        else if (LOWER.has(part)) side = 'lower';
+        else { // the trunk: whichever side of the cut its middle is
+          const mx = (P[a * 3] + P[b * 3] + P[c * 3]) / 3 - cut.x, my = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3 - cut.y, mz = (P[a * 3 + 2] + P[b * 3 + 2] + P[c * 3 + 2]) / 3 - cut.z;
+          side = mx * up.x + my * up.y + mz * up.z > 0 ? 'upper' : 'lower';
+        }
+        if (!lists[side]) halves[side].push((lists[side] = { mesh, tris: [] }));
+        lists[side].tris.push(P[a * 3], P[a * 3 + 1], P[a * 3 + 2], P[b * 3], P[b * 3 + 1], P[b * 3 + 2], P[c * 3], P[c * 3 + 1], P[c * 3 + 2]);
+      }
+    });
+    const ground = this.world.heightAt(cut.x, cut.z);
+    const side = across ? across.clone().setY(0).normalize() : new THREE.Vector3(1, 0, 0);
+    let fallDir = fall ? fall.clone().setY(0) : new THREE.Vector3().crossVectors(side, UP);
+    if (fallDir.lengthSq() < 1e-6) fallDir.set(0, 0, 1);
+    fallDir.normalize();
+    if (!fall && Math.random() < 0.5) fallDir.negate();
+    const out = {};
+    for (const key of ['upper', 'lower']) {
+      const list = halves[key];
+      const all = list.flatMap((b) => b.tris);
+      if (all.length < 9) continue;
+      const matCache = new Map(), geos = [];
+      const matFor = (src) => { if (!matCache.has(src)) matCache.set(src, gibMaterial(src)); return matCache.get(src); };
+      // the pivot: the top half turns about its middle, the legs about their feet
+      const c = new THREE.Vector3();
+      for (let i = 0; i < all.length; i += 3) c.x += all[i], c.y += all[i + 1], c.z += all[i + 2];
+      c.divideScalar(all.length / 3);
+      if (key === 'lower') c.set(hips.x, ground, hips.z);
+      const g = new THREE.Group();
+      g.position.copy(c);
+      for (const b of list) {
+        const arr = new Float32Array(b.tris.length);
+        for (let i = 0; i < b.tris.length; i += 3) { arr[i] = b.tris[i] - c.x; arr[i + 1] = b.tris[i + 1] - c.y; arr[i + 2] = b.tris[i + 2] - c.z; }
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+        geo.computeVertexNormals();
+        geos.push(geo);
+        const m = new THREE.Mesh(geo, matFor(b.mesh.material));
+        m.castShadow = true; m.receiveShadow = true;
+        g.add(m);
+      }
+      // the cut face: raw meat with the spine through it
+      const capN = up.clone().multiplyScalar(key === 'upper' ? -1 : 1);
+      const capGeo = new THREE.CircleGeometry(0.13, 10);
+      geos.push(capGeo);
+      const cap = new THREE.Mesh(capGeo, meatMats[1]);
+      cap.position.copy(cut).sub(c).addScaledVector(capN, -0.01);
+      cap.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), capN);
+      cap.scale.set(1.15, 0.8, 1);
+      g.add(cap);
+      const spine = new THREE.Mesh(shardGeo, boneMat);
+      spine.scale.set(0.025, 0.025, 0.04);
+      spine.position.copy(cut).sub(c).addScaledVector(fallDir, -0.07).addScaledVector(capN, 0.015);
+      g.add(spine);
+      this.scene.add(g);
+      const half = {
+        key, g, cutLocal: cut.clone().sub(c), nLocal: capN.clone(), t: 0, phase: key === 'upper' ? 'fly' : 'stand',
+        stand: rand(0.45, 0.85), angle: 0, w: key === 'upper' ? rand(2.6, 3.6) : 0.15,
+        axis: new THREE.Vector3().crossVectors(UP, key === 'upper' ? fallDir : fallDir.clone().negate()).normalize(),
+        q0: g.quaternion.clone(), pivot: c.clone(), vel: key === 'upper' ? fallDir.clone().multiplyScalar(rand(1, 1.6)).addScaledVector(UP, rand(0.4, 1)) : null,
+        sprayT: 0, beatT: 0,
+      };
+      if (key === 'upper') half.lowest = Math.max(0.12, c.y - ground - 0.02); // how far its middle sits above the ground at first
+      const piece = { obj: g, vel: new THREE.Vector3(), radius: 0.3, contact: 0.1, flat: false, bleed: false, chunk: false, own: { geos, mats: [...matCache.values()] },
+        dripT: 0, age: 0, bounces: 0, settled: false, axis: half.axis, spin: 0, life: 0, hold: PART_HOLD * rand(0.95, 1.1), depth: 1.1, sunk: 0, fading: false,
+        step: (dt) => this._halfStep(half, dt) };
+      this.pieces.push(piece);
+      out[key] = g;
+    }
+    // what bursts out as it parts
+    const gr = this.gore;
+    for (let i = 0; i < 10; i++) {
+      const d = side.clone().multiplyScalar(i % 2 ? 1 : -1).addScaledVector(UP, rand(-0.2, 0.6)).add(new THREE.Vector3(rand(-0.4, 0.4), 0, rand(-0.4, 0.4))).normalize();
+      gr.spray(cut, d, { count: 50, speed: rand(3, 6.5), spread: 0.35, size: 0.015, upBias: 0.2 });
+    }
+    gr.spray(cut, UP, { count: 80, speed: 4, spread: 0.6, size: 0.012, upBias: 0.5 });
+    gr.puff(cut, side, { count: 8, size: 0.16, speed: 3, alpha: 0.5, life: 0.6 });
+    gr.puff(cut, side.clone().negate(), { count: 8, size: 0.16, speed: 3, alpha: 0.5, life: 0.6 });
+    for (let i = 0; i < 12; i++) { // guts and gristle
+      const s = rand(0.03, 0.07);
+      const m = new THREE.Mesh(meatGeos[i % 3], meatMats[i % 3]);
+      m.scale.set(s * rand(0.7, 1.5), s * rand(0.6, 1.1), s * rand(0.7, 1.5));
+      m.position.copy(cut).add(_v.set(rand(-0.1, 0.1), rand(-0.1, 0.1), rand(-0.1, 0.1)));
+      m.castShadow = true;
+      this.scene.add(m);
+      const v = side.clone().multiplyScalar((i % 2 ? 1 : -1) * rand(1.5, 4)).addScaledVector(UP, rand(1, 3)).add(new THREE.Vector3(rand(-1, 1), 0, rand(-1, 1)));
+      this.add(m, v, { radius: s, spin: rand(6, 16), bleed: true, contact: s * 0.6, chunk: true, size: s * 1.4 });
+    }
+    gr.createPool(cut.x, cut.z).add(1.4);
+    const au = this.audio?.at ? this.audio.at(cut) : this.audio;
+    au?.fleshSlash?.(1); au?.fleshStab?.(1); au?.boneHit?.(0.8); au?.bloodSpurt?.(1);
+    return cut;
+  }
+
+  // One half of a body cut in two: falling / toppling (no general physics: a top half rolls onto its back, the legs
+  // fall over like a felled post), and the cut end pumping blood (hard at first, in beats, dying away).
+  _halfStep(h, dt) {
+    const g = h.g, w = this.world;
+    h.t += dt;
+    if (h.phase === 'fly') { // the top half: drops, turning over as it goes
+      h.vel.y -= 9.81 * dt;
+      g.position.addScaledVector(h.vel, dt);
+      h.angle = Math.min(1.5, h.angle + h.w * dt);
+      const lie = 0.12 + (h.lowest - 0.12) * Math.max(0, Math.cos(h.angle)) ** 2; // upright: its middle high; on its back: low
+      const gy = w.heightAt(g.position.x, g.position.z);
+      if (g.position.y < gy + lie && h.vel.y < 0) {
+        g.position.y = gy + lie;
+        const impact = -h.vel.y;
+        h.vel.set(h.vel.x * 0.3, impact > 2 ? impact * 0.15 : 0, h.vel.z * 0.3);
+        if (impact > 1.5) { this.audio?.at?.(g.position)?.bodyFall?.(); this.gore.spray(g.position, UP, { count: 25, speed: 1.4, spread: 0.6, size: 0.013 }); }
+        if (h.angle >= 1.45 || impact < 0.6) { h.phase = 'roll'; }
+      }
+      g.quaternion.copy(_q.setFromAxisAngle(h.axis, h.angle)).multiply(h.q0);
+    } else if (h.phase === 'roll') { // on the ground: settle onto its back
+      h.angle = Math.min(1.5, h.angle + 2.5 * dt);
+      h.vel.multiplyScalar(Math.exp(-dt * 5));
+      g.position.addScaledVector(h.vel.setY(0), dt);
+      g.position.y = w.heightAt(g.position.x, g.position.z) + 0.12 + (h.lowest - 0.12) * Math.max(0, Math.cos(h.angle)) ** 2;
+      g.quaternion.copy(_q.setFromAxisAngle(h.axis, h.angle)).multiply(h.q0);
+      if (h.angle >= 1.5) h.phase = 'rest';
+    } else if (h.phase === 'stand') { // the legs: a moment upright, knees going...
+      if (h.t > h.stand) h.phase = 'topple';
+    } else if (h.phase === 'topple') { // ...then over like a post
+      h.w += (9.81 / 0.6) * Math.sin(Math.max(0.05, h.angle)) * dt;
+      h.angle = Math.min(1.45, h.angle + h.w * dt);
+      g.quaternion.copy(_q.setFromAxisAngle(h.axis, h.angle)).multiply(h.q0);
+      if (h.angle >= 1.45) { h.phase = 'rest'; this.audio?.at?.(g.position)?.bodyFall?.(); this.gore.spray(g.localToWorld(h.cutLocal.clone()), UP, { count: 30, speed: 1.6, spread: 0.6, size: 0.013 }); }
+    }
+    g.updateMatrixWorld(true);
+    // the fountain: the cut end pumps in beats for a couple of seconds, then pours, then oozes
+    if (h.t < 6) {
+      const at = g.localToWorld(h.cutLocal.clone()), n = h.nLocal.clone().applyQuaternion(g.quaternion);
+      const strength = h.t < 2.2 ? 1 : Math.max(0, 1 - (h.t - 2.2) / 3.8);
+      h.beatT -= dt;
+      if (h.beatT <= 0 && h.t < 3.5) {
+        h.beatT = rand(0.45, 0.6);
+        for (let i = 0; i < 3; i++) this.gore.spray(at, n.clone().add(new THREE.Vector3(rand(-0.25, 0.25), rand(0, 0.3), rand(-0.25, 0.25))).normalize(), { count: Math.round(26 * strength), speed: rand(3.5, 5.5) * (0.5 + 0.5 * strength), spread: 0.08, size: 0.024, upBias: 0.2 });
+      }
+      h.sprayT -= dt;
+      if (h.sprayT <= 0) {
+        h.sprayT = 0.05;
+        this.gore.spray(at, n, { count: Math.max(2, Math.round(14 * strength)), speed: 1 + 2.5 * strength, spread: 0.4, size: 0.014, upBias: 0.1 });
+        if (Math.random() < 0.3) this.gore.drip(at, 0.012);
+      }
+    }
+  }
+
   // Throw an existing object (a dropped weapon) as a piece. flat: it settles lying flat.
   // own: { geos, mats } made for this piece alone (disposed when it's gone; anything else is shared and is left be).
   // size: about how far it reaches from its middle (how deep it has to sink to be out of sight).
@@ -273,6 +462,7 @@ export class Gibs {
     for (const p of this.pieces) {
       p.life += dt;
       if (p.life > p.hold) { if (this._expire(p, dt)) { this._remove(p); p.removed = gone = true; } continue; }
+      if (p.step) { p.step(dt); continue; } // (a half body: its own motion)
       if (p.settled) continue;
       const o = p.obj;
       p.age += dt;

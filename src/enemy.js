@@ -21,6 +21,7 @@ import { Gibs } from './gibs.js';
 import { Ragdoll } from './ragdoll.js';
 import { makeVoice } from './audio.js';
 import { GUARD, SLASHES, STAB, STAB_CHAMBER, BLOCK, samplePose, keysFrom, clonePose } from './moves.js';
+import { DUAL_GUARD, mirrorPose, dualSlash, dualBlock, dualStabCharged, dualScissor } from './dual.js';
 
 const MODEL_URL = import.meta.env.BASE_URL + 'models/player.glb';
 const TARGET_HEIGHT = 1.78;
@@ -38,6 +39,8 @@ const FADE_TIME = 2.5;
 // A weapon a dead fighter left lying about (dropped, stuck in a wall, thrown, blown off with the body) stays a while
 // so the death reads, then sinks into the ground fading as it goes (fades in place off a wall) and is gone.
 const LITTER_WAIT = 9;             // seconds it lies there first
+const SWORD_LIE = 25;              // ...a sword lies longer (anyone can pick it up: you, someone without one, someone after a second)
+const SCAVENGE_R = { none: 14, second: 7 }; // how far they'll go for a sword lying about (none in hand / a second one)
 const LITTER_SINK = 2.5;           // seconds to sink / fade away
 const LITTER_DEPTH = 0.3;          // how far it sinks
 // What a weapon copy has to itself (safe to dispose): its cloned GLB materials, its blood-stained steel (makeStainable
@@ -57,6 +60,14 @@ const TEND_TIME = 4.5;             // a teammate binding you up
 const SELF_CARE_TIME = 4;          // patching yourself
 const CARE_ABORT = 3.2;            // anyone hostile this close: up and fight
 const CARE_START = 7;              // ...and nobody starts while a hostile is nearer than this
+// Plucking out what's stuck in someone (the player's sword left in them, a spear): the one it's in, if the hilt is
+// within reach of a hand (swords only), else a teammate. Timeline as fractions of the move: reach, grip + strain, rip.
+const PLUCK_SELF_TIME = 1.5, PLUCK_HELP_TIME = 1.75;
+const PLUCK_REACH = 0.3, PLUCK_GRIP = 0.5, PLUCK_RIP = 0.7;
+const PLUCK_WAIT = [0.7, 2.0];    // how long it's in them before they go for it themselves (x (1 + weakness))
+const PLUCK_HELP_R = 12;          // a teammate this near comes over to pull a spear (or an unreachable sword) out
+const PLUCK_ABORT = 2.6;          // anyone hostile this close to the helper: leave it and fight
+const PLUCK_CARRY = { hand: [0.32, 0.92, 0.12], blade: [0.5, -0.55, 0.65], twist: 0.25, lean: 0.2, off: 9 }; // own weapon held low and out to the side
 const KNEEL_DROP = 0.42;
 export const MAX_PARTY = 20;
 export const PARTY_SIZES = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20];
@@ -82,6 +93,17 @@ const SKEWER_HOLD = 1.7;           // seconds they hold a run-through player on 
 const KICK_CHANCE = 0.4;           // instead of ripping the blade out
 const PIN_CHANCE = 0.6;            // with a wall behind you
 const KICK_TIME = 0.72, KICK_CONTACT = 0.38;
+// Held on the player's blade while he just stands there: they do something about it (_offBladeTick).
+const OFF_BLADE_WAIT = [1.0, 1.8];   // seconds he can dawdle (x (1 + 0.8 weakness)) before they act
+const OFF_BLADE_RIP = { grab: 0.32, strain: 0.62, off: 1.08, end: 1.35 }; // hands on the steel, strain, push off it
+const OFF_BLADE_LEN = 0.62;          // how far they slide back along it to come off the point
+// Two swords (one pulled out of themselves / a teammate, or picked up): a crossed guard, double cuts, a double thrust.
+const DUAL_IDLE = { keys: [{ t: 0, ...DUAL_GUARD }, { t: 1, ...DUAL_GUARD }], u: 0 }; // both blades up, always
+const DUAL_PARRY = 0.3;              // a cut that wasn't read still meets one of the two blades this often
+const DUAL_TEAR = 0.45;              // through you on both points: chance they tear them apart (x more when you're weak)
+const TEAR_TIME = 0.42;              // the tear: both blades wrenched out sideways
+const HALVE_BELOW = 45;              // the scissor finisher cuts you in half at or under this much blood
+const HALVE_PARTS = new Set(['torso', 'abdomen']); // (or anything at the waist: an arm in the way doesn't stop it)
 const JUMP_SPEED = 4.9, JUMP_GRAVITY = 15;  // the player's own jump
 const PIN_RANGE = 1.5;             // wall this far behind your chest (along the blade)
 const PIN_DRIVE = 0.34;
@@ -264,8 +286,9 @@ function formationSlot(anchor, dir, k, m, gap = 1.7, out = new THREE.Vector3()) 
   return out.set(anchor.x + dir.z * (col - (inRow - 1) / 2) * gap - dir.x * row * 1.6, 0,
     anchor.z - dir.x * (col - (inRow - 1) / 2) * gap - dir.z * row * 1.6);
 }
-const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3(), _v4 = new THREE.Vector3();
+const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3(), _v4 = new THREE.Vector3(), _v5 = new THREE.Vector3();
 const _q1 = new THREE.Quaternion(), _q2 = new THREE.Quaternion(), _s1 = new THREE.Vector3(), _m1 = new THREE.Matrix4();
+const _poseL = { hand: [0, 0, 0], blade: [0, 0, 1], twist: 0, lean: 0, off: 0 };
 const _ab = new THREE.Vector3(), _pq = new THREE.Vector3(), _r = new THREE.Vector3();
 
 // Closest points between segments p1+s*d1 and p2+t*d2 (s,t in [0,1]). Writes {s,t}, returns squared distance.
@@ -462,6 +485,7 @@ export class Enemy {
       squad: 0, archerPref: false, engagedT: 0, rotateAt: rand(...ROTATE_TIME), fallbackT: 0, reserveR: RESERVE_R, pressed: false,
       strafeDir: Math.random() < 0.5 ? 1 : -1, strafeT: rand(2, 4), ring: rand(3.0, 4.3), pending: null, seenMove: null, riposte: false, riposteT: 0,
       care: null, careCD: rand(2, 5), careCount: 0, group: null, holdPos: null, pointBlank: false,
+      pluck: null, pluckAt: 0, pluckCD: 0,
     };
     this.kneelW = 0;
     this.hardy = 1;                 // < 1 after a teammate has bound them up: hits hurt less
@@ -484,6 +508,9 @@ export class Enemy {
     this.moveVel = new THREE.Vector3();
     this.procW = 0;
     this.procPose = clonePose(GUARD);
+    this.procPoseL = mirrorPose(DUAL_GUARD);
+    this.sword2 = null;               // a second sword in the left hand
+    this.sword2Edge = new THREE.Vector3(1, 0, 0);
     this.meleeFrame = null;
     this.edgeDir = new THREE.Vector3(1, 0, 0);
     this.prevTip = null;
@@ -560,9 +587,15 @@ export class Enemy {
     this.root.updateMatrixWorld(true);
     if (!settled && !rag) this._procedural(dt);
     if (!settled) this._attackPose(dt);
+    if (!settled && this.offBlade?.kind === 'rip') this._offBladePose();
     if (!settled) this._aimPose(dt);
     if (rag) this.rag.update(dt, frozen);
     this._placeWeapons(dt);
+    if (this.strayIn) { // a sword left in them (someone else's): it goes where they go
+      const SI = this.strayIn;
+      if (!SI.socket.parent) this.strayIn = null;
+      else { SI.socket.updateWorldMatrix(true, false); SI.socket.matrixWorld.decompose(SI.mesh.position, SI.mesh.quaternion, _s1); SI.mesh.updateMatrixWorld(true); }
+    }
     if (this.spawnIn) this._updateSpawnIn(dt);
     this._updateCapsules();
     if (this.alive) this._attackHits();
@@ -612,11 +645,20 @@ export class Enemy {
   }
 
   _behaviour(dt, playerPos) {
+    if (this.offBlade) { // getting themselves off the player's blade (or the kick's follow-through)
+      this.root.rotation.y = this.facing;
+      this.attack = null; this.roll = null; this.block = null; this.swap = null;
+      this._stopAim();
+      this.moveVel.set(0, 0, 0);
+      this._updateOffBlade(dt);
+      return;
+    }
     if (this.impaled?.held || this.impaled?.pinned || this.lifted) { // pinned on the player's blade (or nailed to a wall by it, or held up on two)
       this.root.rotation.y = this.facing;
       this.attack = null; this.roll = null; this.block = null; this.swap = null;
       this._stopAim();
       this.moveVel.set(0, 0, 0);
+      this._offBladeTick(dt);
       return;
     }
     if (this.down) { this.jump = null; this._updateDown(dt); return; }
@@ -645,7 +687,7 @@ export class Enemy {
     // cornered: an archer the player has walked up to draws steel and fights
     const cornerAt = ai.pointBlank ? 2.0 : 4.3; // some keep the bow up even at arm's length
     if (dist < cornerAt) ai.cornered = true; else if (dist > cornerAt + 3.2) ai.cornered = false;
-    const kneel = ai.care?.kneel || this.attack?.kind === 'pickup' ? 1 : 0; // (down on one knee to pick a thrown weapon up)
+    const kneel = ai.care?.kneel || this.attack?.kind === 'pickup' || this.attack?.kneel || (ai.pluck?.kind === 'help' && ai.pluck.kneel) ? 1 : 0; // (down on one knee to pick a thrown weapon up / pull a spear out of someone lying down)
     this.kneelW += (kneel - this.kneelW) * (1 - Math.exp(-dt * (kneel ? 5 : 6)));
 
     if (this.roll) {
@@ -662,6 +704,13 @@ export class Enemy {
         this._defendAny(dt, player, dist, dirP);
         if (this.block) { this.reactT = 0; this.recoilBlockT = -1; }
       }
+    } else if (ai.pluck) {
+      // pulling a blade out of themselves / a teammate, or holding still while a teammate does it
+      this._stopAim();
+      const y = this._thinkPluck(dt, desired);
+      if (y == null) faceRate = 0; else faceYaw = y;
+      accel = 8;
+      if (ai.pluck?.kind === 'help') { this._separate(desired); this._avoidObstacles(desired); }
     } else if (ai.care) {
       this._stopAim();
       faceYaw = this._thinkCare(dt, desired);
@@ -700,7 +749,7 @@ export class Enemy {
     } else {
       this._stopAim();
       if (mgr.result?.winner === this.faction && (this.cheerCD -= dt) <= 0) { this.cheerCD = rand(4, 10); this.cheerT = rand(1.4, 2.4); }
-      const fetch = this._fetchTick(dt, 99, desired); // nobody to fight: a good time to pick up what they threw
+      const fetch = this._fetchTick(dt, 99, desired) ?? this._scavengeTick(dt, 99, desired); // nobody to fight: a good time to pick up what they threw (or a sword)
       if (fetch) faceYaw = fetch.faceYaw ?? faceYaw;
       else if (!this.foe) this._noFoe(dt, desired);
       else if (playerPos && dist < 4) desired.copy(dirP).multiplyScalar(-1.1); // player down: back off
@@ -782,6 +831,12 @@ export class Enemy {
 
   // ---- throwing the spear / hammer, getting it back, and going for someone on their knees ----
   // Whoever they're fighting is on their knees (seeing to wounds) or lying on the ground.
+  // The one they're fighting is nearly done (low on blood / badly hurt): time for the finisher.
+  _foeWeak() {
+    const f = this.foe;
+    if (!f) return false;
+    return f === this.mgr.player ? f.blood <= HALVE_BELOW + 10 : (f.weakness ?? 0) > 0.5;
+  }
   _foeLow() {
     const f = this.foe;
     if (!f) return false;
@@ -805,7 +860,7 @@ export class Enemy {
       if (low && !ai.lowShot) { ai.lowShot = true; this.archer.cooldown = Math.min(this.archer.cooldown, rand(0.05, 0.4)); }
       if (!low) ai.lowShot = false;
     }
-    if (!ai.punish) { const got = this._fetchTick(dt, dist, desired); if (got) return got; }
+    if (!ai.punish) { const got = this._fetchTick(dt, dist, desired) ?? this._scavengeTick(dt, dist, desired); if (got) return got; }
     ai.throwCD = (ai.throwCD ?? rand(3, 6)) - dt;
     const kind = this.meleeKind;
     if ((kind !== 'spear' && kind !== 'hammer') || this.weapon !== 'sword' || this.swap || this.attack || this.swordless || ai.fetch) return null;
@@ -842,7 +897,7 @@ export class Enemy {
   // From _updateAttack: the moment of release / the moment the hand closes on it.
   _throwTick(a) {
     if (a.kind === 'throw' && !a.released && a.u >= a.release) { a.released = true; this._releaseThrow(a); }
-    else if (a.kind === 'pickup' && !a.grabbed && a.u >= PICKUP_GRAB) { a.grabbed = true; this._grabThrown(a.fetch); }
+    else if (a.kind === 'pickup' && !a.grabbed && a.u >= PICKUP_GRAB) { a.grabbed = true; if (a.fetch?.scav) this._grabLoose(a.fetch.scav); else this._grabThrown(a.fetch); }
   }
 
   _releaseThrow(a) {
@@ -998,6 +1053,136 @@ export class Enemy {
     if (!ai.holdPos && dist < ai.reserveR - 1.2) desired.addScaledVector(dirP, -1.2 * slow);
   }
 
+  // ---- plucking out what's stuck in a body (the player's sword left in them, a spear) ----
+  // self: grab the hilt and rip it out. help: go to the shaft's free end and pull it out of the teammate (kneeling if
+  // they're lying down). patient: hold still for it. Returns the way to face (null: don't turn).
+  _thinkPluck(dt, desired) {
+    const J = this.ai.pluck, mgr = this.mgr;
+    J.t += dt;
+    if (J.kind === 'patient') {
+      const H = J.partner;
+      if (!H?.alive || H.gone || H.ai.pluck?.partner !== this) { mgr.endPluck(this, true); return this.facing; }
+      desired.set(0, 0, 0);
+      return null;
+    }
+    const item = J.item, P = J.kind === 'help' ? J.partner : this;
+    if (J.started || !item.valid() || J.t > 14 || (J.kind === 'help' && (!P?.alive || P.gone || P.ai.pluck?.partner !== this))) {
+      mgr.endPluck(this, true); // cut short (a hit, a block, it came out some other way)
+      return this.facing;
+    }
+    if (J.kind === 'self') {
+      if (this.reactT <= 0 && !this.down && !this.roll) this._startPluck(J);
+      return this.facing;
+    }
+    // stand at the free end of it, the shaft by your pulling hand, facing along it
+    const { grip, dir } = item.pose();
+    const G = grip.addScaledVector(dir, item.grabAlong());
+    // facing along the shaft; one standing up out of someone on their back: facing it from wherever they came
+    const d = _v1.set(dir.x, 0, dir.z);
+    J.steep = d.length() < 0.55;
+    if (J.steep) {
+      J.face ??= new THREE.Vector3(G.x - this.position.x, 0, G.z - this.position.z);
+      d.copy(J.face);
+      if (d.lengthSq() < 1e-4) d.set(Math.sin(this.facing), 0, Math.cos(this.facing));
+    }
+    d.normalize();
+    const side = this.weapon === 'bow' ? -1 : 1; // (a bow in the left hand: pull with the right)
+    const spot = _v3.copy(G).addScaledVector(d, J.steep ? -0.3 : -0.24).addScaledVector(_v2.set(-d.z, 0, d.x), (J.steep ? 0.16 : 0.2) * side); // (short arms: right up to it)
+    const to = spot.sub(this.position).setY(0), len = to.length();
+    const yaw = Math.atan2(d.x, d.z);
+    J.nearT = len < 1.0 ? (J.nearT ?? 0) + dt : 0; // can't get any closer (a wall, the edge, a body in the way): from here, then
+    if (len > 0.14 && J.nearT < 2) {
+      const sp = Math.max(0.35, Math.min(len * 1.8, len > 4 ? 3.8 : 1.8)) * (1 - 0.5 * this.weakness);
+      desired.copy(to).multiplyScalar(sp / len);
+      return len > 1.2 ? Math.atan2(to.x, to.z) : yaw;
+    }
+    desired.set(0, 0, 0);
+    J.kneel = G.y - this.position.y < 0.75; // lying on the ground: down on one knee to it
+    if (Math.abs(angleDelta(this.facing, yaw)) < 0.35 && (!J.kneel || this.kneelW > 0.6)) this._startPluck(J);
+    return yaw;
+  }
+
+  _startPluck(J) {
+    const item = J.item, { grip } = item.pose();
+    J.started = true;
+    const self = J.kind === 'self', bow = this.weapon === 'bow';
+    const start = this.procW > 0.5 ? this.procPose : GUARD;
+    const carry = { ...PLUCK_CARRY, twist: bow ? -0.25 : 0.25, lean: J.kneel ? 0.45 : PLUCK_CARRY.lean };
+    if (J.kneel) carry.hand = [0.4, 0.58, 0.1]; // (on one knee: down by the knee)
+    const rip = { ...carry, lean: carry.lean - 0.3 }; // thrown back into the pull
+    const key = (t, p) => ({ t, ...clonePose(p) });
+    this.attack = {
+      kind: 'pluck', job: J, item, kneel: !!J.kneel, hand: bow ? 'R' : 'L',
+      keys: [key(0, start), key(PLUCK_REACH * 0.8, carry), key(PLUCK_GRIP, carry), key(PLUCK_RIP, rip), key(0.86, carry), key(1, GUARD)],
+      duration: (self ? PLUCK_SELF_TIME : PLUCK_HELP_TIME) * (1 + 0.4 * this.weakness),
+      active: [9, 9], lunge: [0, 0, 0], trackUntil: 0, power: 0, t: 0, u: 0, done: true, swung: true, hold: false, holdT: 0, speed: 1, riposte: false,
+      grabAlong: (self ? this.mgr._selfGrab(this, item) : null) ?? item.grabAlong(), slideMax: Math.max(0.15, item.len - grip.distanceTo(item.entry()) + 0.06), out: false,
+    };
+    this.block = null; this.swap = null;
+    this.moveVel.multiplyScalar(0.3);
+  }
+
+  // From _updateAttack: reach, close the hand and strain at it (the hilt trembles), then rip it out along itself.
+  _pluckTick(dt, a, desired) {
+    const J = a.job, item = a.item, patient = J.kind === 'help' ? J.partner : this;
+    if (a.out) {
+      if (a.clatterT !== undefined && (a.clatterT -= dt) <= 0) { a.clatterT = undefined; this.sfx?.swordHit?.('stone', item.kind === 'spear' ? 0.45 : 0.35); }
+      return;
+    }
+    if (!item.valid() || !patient.alive) { this.attack = null; this.mgr.endPluck(this, true); return; }
+    desired.set(0, 0, 0);
+    if (a.u < PLUCK_GRIP) {
+      if (a.u > PLUCK_REACH) {
+        if (!a.gripped) { a.gripped = true; patient.sfx?.enemyPain?.(0.8); }
+        item.setSlide(0.007 * (1 + Math.sin(this.time * 47)) * smooth(PLUCK_REACH, PLUCK_GRIP, a.u));
+        patient.flinchV.x += (Math.random() - 0.5) * dt * 10; patient.flinchV.z += (Math.random() - 0.5) * dt * 10;
+      }
+      return;
+    }
+    const { dir } = item.pose();
+    if (!a.ripping) {
+      a.ripping = true;
+      this.sfx?.fleshStab?.(0.55);
+      patient.sfx?.enemyPain?.(1);
+      patient.headKickV?.addScaledVector(_v1.copy(dir).negate().setY(0), 2.5);
+    }
+    const k = smooth(PLUCK_GRIP, PLUCK_RIP, a.u);
+    item.setSlide(k * a.slideMax);
+    // a helper walks back with it as it comes
+    if (J.kind === 'help' && !J.steep) desired.set(-dir.x, 0, -dir.z).normalize().multiplyScalar(1.5 * Math.sin(Math.PI * k));
+    if (a.u < PLUCK_RIP) return;
+    // out
+    a.out = true;
+    a.clatterT = item.kind === 'spear' ? 0.5 : 0.3;
+    item.finish(dir.clone().negate(), this);
+    if (patient.alive) {
+      patient.trauma += J.kind === 'self' ? 7 : 4;
+      if (patient.trauma >= 100) patient.die('trauma', dir.clone().negate());
+    }
+    this.mgr.endPluck(this, false);
+  }
+
+  // The pulling hand on the hilt / shaft (the other keeps their own weapon low, out of the way).
+  _pluckPose(a, w) {
+    const b = this.bones, L = a.hand === 'L';
+    const up = L ? b.UpperArmL : b.UpperArmR, lo = L ? b.LowerArmL : b.LowerArmR, wr = L ? b.WristL : b.WristR;
+    if (!up || !lo || !wr) return;
+    if (!a.out) {
+      const p = a.item.pose();
+      a.lastHand = p.grip.addScaledVector(p.dir, a.grabAlong);
+      a.lastDir = p.dir;
+    }
+    const k = w * smooth(0, PLUCK_REACH, a.u) * (1 - smooth(PLUCK_RIP + 0.04, 0.95, a.u));
+    if (k < 0.001 || !a.lastHand) return;
+    const right = _v1.set(-Math.cos(this.facing), 0, Math.sin(this.facing)), fwd = _v2.set(Math.sin(this.facing), 0, Math.cos(this.facing));
+    const pole = right.clone().multiplyScalar(L ? -0.7 : 0.7).addScaledVector(UP, -0.8).addScaledVector(fwd, -0.2);
+    gripHandle(wr, a.lastDir, k);
+    const off = fistCenter(wr).sub(worldPos(wr));
+    twoBoneIK(up, lo, wr, a.lastHand.clone().sub(off), pole, k);
+    gripHandle(wr, a.lastDir, k);
+    curlFingers(wr, 1.3 * k);
+  }
+
   // Seeing to wounds. patient: get back a few steps and kneel; medic: go to them, kneel alongside and bind them up;
   // self: kneel where they are and patch themselves up (badly). Returns the way to face.
   _thinkCare(dt, desired) {
@@ -1141,9 +1326,10 @@ export class Enemy {
       if (p.state === 'slash' && dist < 3.0) {
         ai.seenMove = p.melee;
         const u = p.stateTime / p.melee.duration;
-        if (this.defenseCD <= 0 && u < p.melee.active[0] && Math.random() < (this.tac ? 0.97 : skill * 0.85)) {
+        const two = this.dualReady; // two blades to put in the way: they block far more
+        if (this.defenseCD <= 0 && u < p.melee.active[0] && Math.random() < (this.tac ? 0.97 : two ? 1 - (1 - skill * 0.85) ** 2 : skill * 0.85)) {
           const canBlock = this.canBlockWith;
-          const kind = canBlock && Math.random() < (this.tac ? 0.8 : 0.7) ? 'block' : this.tac ? 'side' : 'back';
+          const kind = canBlock && Math.random() < (this.tac ? 0.8 : two ? 0.95 : 0.7) ? 'block' : this.tac ? 'side' : 'back';
           let t = rand(0.03, 0.13);
           if (kind === 'block') {
             // time the guard so the cut lands early in it (a perfect block); less skill = sloppier timing
@@ -1262,10 +1448,17 @@ export class Enemy {
   }
   get engageRange() { return ENGAGE_RANGE + MELEE_REACH[this.meleeKind ?? 'sword'] - (this.meleeKind === 'hammer' && this._foeLow() ? 0.4 : 0); } // right over someone on the ground for the slam
   get canBlockWith() { return this.weapon === 'sword' && this.meleeKind === 'sword' && !this.swordless && !this.aiming; }
+  // two swords out and ready
+  get dualReady() { return !!this.sword2 && this.alive && this.weapon === 'sword' && this.meleeKind === 'sword' && !this.swordless && !this.sword.userData.emptyHand; }
 
   _startBlock() {
     if (this.meleeKind !== 'sword') return;
     const start = this.procW > 0.5 ? this.procPose : GUARD;
+    if (this.dualReady) { // both blades crossed in front of the face
+      const m = dualBlock(start, mirrorPose(this.procPoseL), 0.47);
+      this.block = { t: 0, dur: m.duration, keys: m.keys, keysL: m.keysL, dual: true };
+      return;
+    }
     this.block = {
       t: 0, dur: 0.72,
       keys: [{ t: 0, ...clonePose(start) }, { t: 0.15, ...clonePose(BLOCK) }, { t: 0.68, ...clonePose(BLOCK) }, { t: 1, ...clonePose(GUARD) }],
@@ -1274,9 +1467,16 @@ export class Enemy {
   // The player's cut met this enemy's guard?
   tryBlock(attackerPos) {
     const b = this.block;
-    if (!b || !this.alive || this.swordless || b.t < 0.04 || b.t > 0.55) return false;
     const to = _v1.set(attackerPos.x - this.position.x, 0, attackerPos.z - this.position.z).normalize();
-    if (to.dot(_v2.set(Math.sin(this.facing), 0, Math.cos(this.facing))) < 0.2) return false;
+    // two blades: one of them is nearly always somewhere in the way of a cut, even one they didn't read
+    if (!b && this.dualReady && !this.attack && !this.roll && !this.down && !this.impaled && this.reactT <= 0
+      && to.dot(_v2.set(Math.sin(this.facing), 0, Math.cos(this.facing))) > 0.3 && Math.random() < DUAL_PARRY) {
+      this.ai.cooldown = Math.max(this.ai.cooldown, rand(0.3, 0.6));
+      this.flinchV.addScaledVector(to, -1.2);
+      return 'normal';
+    }
+    if (!b || !this.alive || this.swordless || b.t < 0.04 || b.t > (b.dual ? 0.62 : 0.55)) return false;
+    if (to.dot(_v2.set(Math.sin(this.facing), 0, Math.cos(this.facing))) < (b.dual ? 0 : 0.2)) return false;
     const perfect = b.t <= PERFECT_BLOCK_T;
     if (perfect) {
       b.t = Math.max(b.t, 0.5); // the guard drops into a riposte
@@ -1308,7 +1508,7 @@ export class Enemy {
   _separate(desired) {
     if (this.ai.care?.kneel) return; // on their knees: they stay put
     for (const o of this.mgr._enemies) {
-      if (o === this || !o.alive || o.fading || o === this.ai.care?.partner || o.faction !== this.faction) continue; // (the other side: that's the fight)
+      if (o === this || !o.alive || o.fading || o === this.ai.care?.partner || o === this.ai.pluck?.partner || o.faction !== this.faction) continue; // (the other side: that's the fight)
       const dx = this.position.x - o.position.x, dz = this.position.z - o.position.z, d = Math.hypot(dx, dz);
       const want = this.ai.role === 'archer' || o.ai.role === 'archer' ? 3.0 : 1.5;
       if (d < want && d > 1e-4) { const k = (want - d) * 1.8 / d; desired.x += dx * k; desired.z += dz * k; }
@@ -1465,6 +1665,18 @@ export class Enemy {
     } else if (want === 'dive' && kind === 'hammer') {
       // the jump slam (the player's own): up overhead in the air, held there on the way down (_updateAttack)
       a = { kind: 'slam', dive: true, keys: keysFrom(start, DIVE), duration: DIVE.duration, active: DIVE.active, lunge: [0, 0, 0], trackUntil: DIVE_HOLD, power: DIVE.power };
+    } else if (this.dualReady && kind === 'sword') {
+      // two swords: a double thrust (both points in), the finisher (a scissor cut across the middle, on someone weak),
+      // or one of the double cuts
+      const sL = this.procW > 0.5 ? mirrorPose(this.procPoseL) : clonePose(DUAL_GUARD);
+      const fin = !stab && this._foeWeak() && Math.random() < 0.75;
+      const idx = comboIdx ?? ((Math.random() * SLASHES.length) | 0);
+      const m = stab ? dualStabCharged(start, sL) : fin ? dualScissor(start, sL) : dualSlash(idx, start, sL);
+      a = {
+        kind: stab ? 'stab' : 'slash', dual: true, idx, keys: m.keys, keysL: m.keysL, duration: m.duration * (stab ? 1 : SLASH_SLOW),
+        active: m.active, activeL: m.activeL, lunge: [m.lunge[0], m.lunge[1], m.lunge[2] * 0.7], trackUntil: m.active[0] - 0.08,
+        power: m.power ?? 0.85, combo: comboIdx !== null, finisher: !!m.finisher, holdU: m.holdU,
+      };
     } else if (kind === 'spear') {
       // a jab from out past sword reach, or the three-poke flurry
       const m = (want ? want === 'triple' : Math.random() < (low ? 0.6 : 0.3)) ? TRIPLE : POKE;
@@ -1543,11 +1755,16 @@ export class Enemy {
       if (a.kick) this._updateKick(dt, a, p);
       else if (!p || p.skewer?.enemy !== this) a.hold = false;
       else if (a.pin) this._updatePin(dt, a, p);
+      else if (a.tear) this._updateTear(dt, a, p);
+      else if (a.force === 'kick' && a.holdT > 0.6) { a.force = null; this._startKick(a); } // (sim.runThrough)
+      else if (a.force === 'tear' && a.holdT > 0.6) { a.force = null; this._startTear(a); }
       else if (!a.decided && a.holdT > (a.decideT ??= rand(0.45, 0.9))) {
-        // what to do with you: nail you to the wall behind you, boot you off, or (later) rip it out
+        // what to do with you: (two blades in you) tear them apart, nail you to the wall behind you, boot you off,
+        // or (later) rip it out
         a.decided = true;
         const wall = this._wallBehindPlayer(p);
-        if (wall && Math.random() < PIN_CHANCE) this._startPin(a, p, wall);
+        if (a.dual && this.sword2 && Math.random() < DUAL_TEAR + 0.4 * (1 - p.blood / 100)) this._startTear(a);
+        else if (wall && Math.random() < PIN_CHANCE) this._startPin(a, p, wall);
         else if (Math.random() < KICK_CHANCE) this._startKick(a);
       } else if (a.holdT > SKEWER_HOLD) { p.ripFree?.(this); a.hold = false; }
       if (!a.pin) { this.flinchV.x += (Math.random() - 0.5) * dt * 3; this.flinchV.z += (Math.random() - 0.5) * dt * 3; }
@@ -1566,6 +1783,7 @@ export class Enemy {
       desired.set(Math.sin(this.facing), 0, Math.cos(this.facing)).multiplyScalar(lv * k * Math.sin(((a.u - l0) / (l1 - l0)) * Math.PI));
     }
     if (a.kind === 'throw' || a.kind === 'pickup') this._throwTick(a);
+    if (a.kind === 'pluck') { this._pluckTick(dt, a, desired); if (!this.attack) return; }
     if (!a.swung && a.u >= a.active[0]) {
       a.swung = true;
       if (a.kind === 'stab' || a.kind === 'poke') this.sfx?.stabThrust?.(a.power);
@@ -1677,6 +1895,25 @@ export class Enemy {
     this._stopAim();
     this.swap = { t: 0, to: 'sword', kind, done: false };
     this.sfx?.weaponSwap?.('sword');
+  }
+
+  // ---- two blades through you, wrenched apart: it cuts you in half ----
+  _startTear(a) {
+    a.tear = { t: 0, done: false };
+    this.sfx?.enemyPain?.(0.9); // the heave
+    this.sfx?.stabThrust?.(1);
+  }
+  _updateTear(dt, a, p) {
+    const T = a.tear;
+    T.t += dt;
+    this.flinchV.addScaledVector(_v1.set(-Math.sin(this.facing), 0, -Math.cos(this.facing)), dt * 4); // leaning back into it
+    if (T.done || T.t < TEAR_TIME * 0.8) return;
+    T.done = true;
+    const across = _v1.set(-Math.cos(this.facing), 0, Math.sin(this.facing)).clone();
+    p.halve?.(across, this.mgr.gibs, { from: this.position.clone(), attacker: this });
+    this.sfx?.fleshSlash?.(1);
+    a.hold = false; // (a.tear stays: the arms stay flung wide through the follow-through)
+    a.t = Math.max(a.t, a.active[1] * a.duration); // the follow-through: both blades out wide
   }
 
   // ---- the player's own tools, used on the player ----
@@ -1817,23 +2054,39 @@ export class Enemy {
 
   // Procedural sword arms (same pose language as the player's moves), blended over the clip.
   _attackPose(dt) {
-    const a = this.alive ? (this.attack ?? (this.block ? { keys: this.block.keys, u: this.block.t / this.block.dur } : null)) : null;
+    const dual = this.dualReady && !this.swap && !this.down && !this.offBlade && !this.impaled?.held && !this.rag.active;
+    const a = this.alive ? (this.attack ?? (this.block ? { keys: this.block.keys, keysL: this.block.keysL, u: this.block.t / this.block.dur } : null) ?? (dual ? DUAL_IDLE : null)) : null;
     this.procW += ((a ? 1 : 0) - this.procW) * (1 - Math.exp(-dt * (a ? (this.block ? 24 : 16) : 7)));
+    const pL = dual ? this.procPoseL : null;
+    if (pL) { // the left hand's own track (authored as a right hand: mirrored across), or the guard
+      samplePose(a.keysL ?? DUAL_IDLE.keys, a.keysL ? a.u : 0, _poseL);
+      if (a.tear) { const k = smooth(0, TEAR_TIME, a.tear.t); _poseL.hand[0] += 0.4 * k; _poseL.blade[0] += 1.1 * k; }
+      mirrorPose(_poseL, pL);
+    }
     if (a) {
       samplePose(a.keys, a.u, this.procPose);
+      if (a.tear) { const k = smooth(0, TEAR_TIME, a.tear.t); this.procPose.hand[0] += 0.4 * k; this.procPose.blade[0] += 1.1 * k; this.procPose.lean -= 0.25 * k; }
       if (a.hold) { this.procPose.hand[0] += (Math.random() - 0.5) * 0.006; this.procPose.hand[1] += (Math.random() - 0.5) * 0.006; }
+      const pl = this.mgr.player;
+      if (a.hold && !a.pin && pl?.skewer?.enemy === this && pl.kneelW > 0.001) { // he's gone down on his knees on it: the blade goes down with him
+        const k = smooth(0, 1, pl.kneelW);
+        this.procPose.hand[1] -= 0.34 * k; this.procPose.hand[2] -= 0.04 * k;
+        this.procPose.blade[1] -= 0.42 * k;
+        this.procPose.lean += 0.18 * k;
+        if (pL) { pL.hand[1] -= 0.34 * k; pL.hand[2] -= 0.04 * k; pL.blade[1] -= 0.42 * k; }
+      }
       if (a.pin) this.procPose.hand[2] += 0.08 * (a.pin.phase === 'drive' ? Math.min(1, a.pin.t / PIN_DRIVE) : 1) - 0.06 * a.pin.tugK - (a.pin.phase === 'pinned' && !a.pin.tugs ? 0.05 * clamp01(1 - a.pin.tugT / 0.9) : 0); // rammed home, strain, then wrenched
     }
     const w = this.procW;
     this.handGrip = null;
-    if (w < 0.001 || !this.bones.UpperArmR) { this.meleeFrame = null; return; }
+    if (w < 0.001 || !this.bones.UpperArmR) { this.meleeFrame = null; this.meleeFrameL = null; return; }
     const stuck = this.alive ? this._stuckGrip() : null;
     if (stuck) { this._stuckPose(stuck, w); return; }
     const p = this.procPose, b = this.bones;
     const right = new THREE.Vector3(-Math.cos(this.facing), 0, Math.sin(this.facing));
     const fwd = new THREE.Vector3(Math.sin(this.facing), 0, Math.cos(this.facing));
-    const twist = p.twist * w;
-    const leanQ = new THREE.Quaternion().setFromAxisAngle(right, -p.lean * 0.6 * w);
+    const twist = (p.twist + (pL?.twist ?? 0)) * w; // two blades: each cut turns the chest its own way
+    const leanQ = new THREE.Quaternion().setFromAxisAngle(right, -(p.lean + (pL?.lean ?? 0)) * 0.6 * w);
     rotateBoneWorld(b.Torso, leanQ.clone().multiply(new THREE.Quaternion().setFromAxisAngle(UP, twist)));
     if (b.Head) rotateBoneWorld(b.Head, new THREE.Quaternion().setFromAxisAngle(UP, -twist * 0.6));
     const toWorld = (v, isDir) => {
@@ -1845,6 +2098,20 @@ export class Enemy {
     const blade = toWorld(p.blade, true).applyQuaternion(leanQ).normalize();
     const poleR = right.clone().multiplyScalar(0.7).addScaledVector(UP, -0.8).addScaledVector(fwd, -0.2);
     twoBoneIK(b.UpperArmR, b.LowerArmR, b.WristR, hand, poleR, w);
+    if (pL) {
+      // the left arm holds its own sword (see _placeSword2)
+      const handL = toWorld(pL.hand, false).sub(pivot).applyQuaternion(leanQ).add(pivot);
+      const bladeL = toWorld(pL.blade, true).applyQuaternion(leanQ).normalize();
+      twoBoneIK(b.UpperArmL, b.LowerArmL, b.WristL, handL, right.clone().multiplyScalar(-0.7).addScaledVector(UP, -0.8).addScaledVector(fwd, -0.2), w);
+      curlFingers(b.WristR, 1.3 * w);
+      curlFingers(b.WristL, 1.3 * w);
+      this.meleeFrame = { blade, w };
+      this.meleeFrameL = { blade: bladeL, w };
+      this.handGrip = { left: p.off, leftW: 0 };
+      if (this.attack?.kind === 'pluck') this._pluckPose(this.attack, w);
+      return;
+    }
+    this.meleeFrameL = null;
     const leftTarget = hand.clone().addScaledVector(blade, p.off);
     const reachL = armLength(b.UpperArmL, b.LowerArmL, b.WristL);
     const distL = worldPos(b.UpperArmL).distanceTo(leftTarget);
@@ -1855,6 +2122,7 @@ export class Enemy {
     curlFingers(b.WristL, 1.2 * wl);
     this.meleeFrame = { blade, w };
     this.handGrip = { left: p.off, leftW: wl };
+    if (this.attack?.kind === 'pluck') this._pluckPose(this.attack, w);
   }
 
   // Both hands on the hilt of a sword stuck in a wall.
@@ -1873,8 +2141,23 @@ export class Enemy {
     this.handGrip = { left: -0.13, leftW: w, exact: true };
   }
 
-  // Blade vs the player's body during the active part of the swing.
+  // Both blades of a two-sword move: the left one runs through the same check with its own window and state.
   _attackHits() {
+    this._bladeHits();
+    const a = this.attack;
+    if (!a?.dual || !a.activeL || !this.sword2) return;
+    const save = { sword: this.sword, active: a.active, done: a.done, prev: this.prevHitTip, edge: this.edgeDir };
+    this.sword = this.sword2; a.active = a.activeL; a.done = !!a.doneL; this.prevHitTip = this.prevHitTipL ?? null; this.edgeDir = this.sword2Edge;
+    a.leftBlade = true;
+    try { this._bladeHits(); } finally {
+      a.leftBlade = false;
+      a.doneL = a.done; this.prevHitTipL = this.prevHitTip;
+      this.sword = save.sword; a.active = save.active; a.done = save.done; this.prevHitTip = save.prev; this.edgeDir = save.edge;
+    }
+  }
+
+  // Blade vs the player's body during the active part of the swing.
+  _bladeHits() {
     const a = this.attack, player = this.foe;
     const vsEnemy = !!player && player !== this.mgr.player;
     if (!a || !player || (vsEnemy ? !player.alive || player.fading : !player.body?.ready || player.ghost) || a.u < a.active[0] || a.u > a.active[1]) { this.prevHitTip = null; return; }
@@ -1910,10 +2193,22 @@ export class Enemy {
         this.sfx?.boneHit?.(1);
         return;
       }
+      if (a.leftBlade && a.hold) { // the second point going in alongside the first
+        player.receiveAttack({ type: 'stab', power: a.power * 0.6, from: this.position.clone(), hit, dir, attacker: this, skewer: false, blockable: false });
+        return;
+      }
       const res = player.receiveAttack({
         type: blunt ? 'blunt' : a.kind === 'poke' ? 'stab' : a.kind, power: a.power, from: this.position.clone(), hit, dir, edge: this.edgeDir.clone(), attacker: this,
         skewer: a.kind === 'stab', blockable: a.kind !== 'stab', knockDown: a.kind === 'slam' || (a.kind === 'hswing' && Math.random() < 0.6),
       });
+      // the scissor cut across someone already weak (or that killed them): cut clean in half
+      const waist = hit.point.y - player.position.y;
+      if (a.finisher && res === 'hit' && (HALVE_PARTS.has(hit.part) || (waist > 0.8 && waist < 1.45 && (hit.part === 'arm' || hit.part === 'hand')))
+        && (player.state === 'dead' || player.blood <= HALVE_BELOW) && player.halve) {
+        player.halve(_v1.set(-Math.cos(this.facing), 0, Math.sin(this.facing)).clone(), this.mgr.gibs, { from: this.position.clone(), attacker: this, y: hit.point.y });
+        a.done = true; a.doneL = true;
+        return;
+      }
       const back = _v2.set(-Math.sin(this.facing), 0, -Math.cos(this.facing)).clone();
       if (res === 'perfect') this.recoil(back);
       else if (res === 'blocked') this.bounce(back);
@@ -1993,9 +2288,9 @@ export class Enemy {
       if (fFwd.dot(_v2.copy(dirP).negate()) > 0.45) {
         ai.seenMove = a;
         const skill = this.skill * (1 - 0.7 * w);
-        if (this.defenseCD <= 0 && a.kind !== 'kick' && Math.random() < (this.tac ? 0.95 : skill * 0.6)) {
+        if (this.defenseCD <= 0 && a.kind !== 'kick' && Math.random() < (this.tac ? 0.95 : this.dualReady ? 1 - (1 - skill * 0.6) ** 2 : skill * 0.6)) {
           const impact = ((a.active[0] + 0.3 * (a.active[1] - a.active[0])) - a.u) * a.duration / (a.speed || 1);
-          const kind = a.kind === 'slash' && this.canBlockWith && Math.random() < (this.tac ? 0.8 : 0.65) ? 'block' : a.kind === 'slam' || a.kind === 'hswing' ? 'back' : 'side';
+          const kind = a.kind === 'slash' && this.canBlockWith && Math.random() < (this.tac ? 0.8 : this.dualReady ? 0.92 : 0.65) ? 'block' : a.kind === 'slam' || a.kind === 'hswing' ? 'back' : 'side';
           const t = kind === 'block' ? Math.max(0.02, impact - BLOCK_AIM_T + rand(-1, 0.5) * (0.05 + 0.2 * (1 - skill))) : Math.max(0.02, impact - rand(0.25, 0.45));
           ai.pending = { t, kind, melee: a, foe: f };
         }
@@ -2024,7 +2319,7 @@ export class Enemy {
   _deadUpdate(dt) {
     this._updatePallor(dt);
     const sd = this.swordDrop; // what fell from their hand: lies there LITTER_WAIT, then the manager sinks it away
-    if (sd?.landed && !sd.discarded && (sd.restT = (sd.restT ?? 0) + dt) > LITTER_WAIT) this._discardDrop();
+    if (sd?.landed && !sd.discarded && (sd.restT = (sd.restT ?? 0) + dt) > (sd.kind === 'sword' && !sd.wall ? SWORD_LIE : LITTER_WAIT)) this._discardDrop();
     if (this.deathHeld) return; // slumped on the blade until it is pulled out
     if (this.topple) this._updateTopple(dt);
     this.deathT += dt;
@@ -2137,6 +2432,39 @@ export class Enemy {
       else { this._placeAt(this.bow.group, SOCKETS.bowBack); this.bow.group.visible = false; }
     }
     if (this.weapon !== 'bow' || !this.aiming || !this.alive || dropped) { this.bow.setNock(null); this.nocked.visible = false; }
+    this._placeSword2();
+  }
+
+  // The second sword, in the left fist: along the left pose's blade when there is one, else wherever the hand points.
+  _placeSword2() {
+    const m = this.sword2, wr = this.bones.WristL;
+    if (!m || !wr) return;
+    const show = this.weapon === 'sword' && this.meleeKind === 'sword' && !this.swordless && (this.alive || this.deathHeld);
+    m.visible = show;
+    if (!show) return;
+    const F = this.meleeFrameL, w = F?.w ?? 0;
+    wr.updateWorldMatrix(true, false);
+    const fallback = _v1.set(1, 0, 0).applyQuaternion(wr.getWorldQuaternion(_q2)).clone();
+    const dir = w > 0.001 ? F.blade.clone().lerp(fallback, 1 - w).normalize() : fallback;
+    const fc = w > 0.001 ? gripHandle(wr, dir) : fistCenter(wr);
+    if (w > 0.001) curlFingers(wr, 1.3 * w);
+    // the edge: leading the cut when it's cutting, flat and level otherwise (as the right one)
+    const tip = fc.clone().addScaledVector(dir, 1.04);
+    const a = this.attack;
+    const side = _v3.set(Math.cos(this.facing), 0, -Math.sin(this.facing)); // (their left)
+    if (!a || !a.keysL || a.kind === 'stab' || a.hold) this.sword2Edge.lerp(side.dot(this.sword2Edge) < 0 ? side.negate() : side, 0.35).normalize();
+    else if (this.prevTipL) {
+      const v = tip.clone().sub(this.prevTipL);
+      v.addScaledVector(dir, -v.dot(dir));
+      if (v.lengthSq() > 2.5e-4) { v.normalize(); if (v.dot(this.sword2Edge) < 0) v.negate(); this.sword2Edge.lerp(v, 0.22).normalize(); }
+    }
+    this.prevTipL = tip;
+    const x = this.sword2Edge.clone().addScaledVector(dir, -this.sword2Edge.dot(dir));
+    if (x.lengthSq() < 1e-6) x.set(1, 0, 0).addScaledVector(dir, -dir.x);
+    x.normalize();
+    m.position.copy(fc);
+    m.quaternion.setFromRotationMatrix(_m1.makeBasis(x, dir, new THREE.Vector3().crossVectors(x, dir)));
+    m.updateMatrixWorld(true);
   }
 
   _placeBow() {
@@ -2485,6 +2813,7 @@ export class Enemy {
     this.trauma += dmg.trauma * this.hardy;
     this.shock += severity * 0.8;
     if (this.ai.care) this.mgr.endCare(this, true); // hit while seeing to wounds: up and fight
+    if (this.ai.pluck && this.ai.pluck.kind !== 'self') this.mgr.endPluck(this, true);
 
     // blood
     this._impactBlood(surf, type, dir, edge, power, severity, hit, force);
@@ -2557,6 +2886,7 @@ export class Enemy {
     if (!this.alive) return;
     this.alive = false;
     this.cause = cause;
+    this.offBlade = null;
     this._deathBurst(at, dir, burst);
     this._startPallor();
     this.deathT = 0;
@@ -2616,14 +2946,21 @@ export class Enemy {
     if (this.swordInWall && this.weapon === 'sword') {
       const st = this.swordInWall;
       this.sword.position.copy(st.grip); this.sword.quaternion.copy(st.quat); this.sword.updateMatrixWorld(true);
-      this.swordDrop = { obj: this.sword, landed: true, restQ: st.quat.clone(), wall: true };
+      this.swordDrop = { obj: this.sword, landed: true, restQ: st.quat.clone(), wall: true, kind: this.meleeKind };
+      if (this.sword2) { const m = this.sword2; this.sword2 = null; this.mgr.dropSword(m, { vel: new THREE.Vector3(rand(-0.6, 0.6), 1.1, rand(-0.6, 0.6)) }); }
       if (dir) this.vel.addScaledVector(_v1.set(dir.x, 0, dir.z).normalize(), 0.8);
       return;
     }
     if (dir) this.vel.addScaledVector(_v1.set(dir.x, 0, dir.z).normalize(), 0.8);
     // drop the sword
     const d = dir ? _v1.set(dir.x, 0, dir.z).normalize() : _v1.set(0, 0, 0);
+    if (this.sword2) { // the second one falls too (lying there for anyone to take)
+      const m = this.sword2;
+      this.sword2 = null;
+      this.mgr.dropSword(m, { vel: new THREE.Vector3(d.x * 0.6 + rand(-0.8, 0.8), 1.1, d.z * 0.6 + rand(-0.8, 0.8)) });
+    }
     this.swordDrop = {
+      kind: this.weapon === 'bow' ? 'bow' : this.sword.userData.emptyHand ? 'none' : this.meleeKind,
       obj: this.weapon === 'bow' ? this.bow.group : this.sword, // whatever was in hand
       vel: new THREE.Vector3(d.x * 0.8 + rand(-0.6, 0.6), 1.0, d.z * 0.8 + rand(-0.6, 0.6)),
       axis: new THREE.Vector3(rand(-1, 1), rand(-0.3, 0.3), rand(-1, 1)).normalize(), spin: rand(4, 8), landed: false,
@@ -2758,6 +3095,8 @@ export class Enemy {
       }
       this.groanT = (this.groanT ?? 0) - dt;
       if (this.groanT <= 0) { this.groanT = rand(1.6, 3.2); this.sfx?.enemyPain?.(0.3 + 0.3 * this.weakness); }
+      const PJ = this.ai.pluck; // a teammate pulling a spear out of them: they lie still for it
+      if (PJ?.kind === 'patient' && PJ.partner?.alive && PJ.partner.ai.pluck?.partner === this) dn.lie = Math.max(dn.lie, dn.t + 0.3);
       if (dn.t < dn.lie) return;
       if (this.weakness > 0.75) { dn.lie = dn.t + rand(1.5, 3); return; } // can't rise (yet)
       // get up: the fall played back
@@ -2777,9 +3116,87 @@ export class Enemy {
     }
   }
 
+  // ---- swords picked up: pulled out of themselves / a teammate and kept, or taken off the ground ----
+  // A hand for it: the one they lost (left in someone), or a second blade for the left hand (sword fighters only).
+  canTakeSword() {
+    if (!this.alive || this.remote) return false;
+    if (this.swordless) return true;
+    if (this.tac && this.kit && !this.kit.sword && this.meleeKind !== 'sword') return true; // (back into the kit)
+    return this.meleeKind === 'sword' && !this.sword2 && !this.sword?.userData.emptyHand;
+  }
+  takeSword(mesh) {
+    if (!mesh) return;
+    if (!mesh.parent) this.mgr.scene.add(mesh);
+    mesh.visible = true;
+    setSwordGlint(mesh, 0);
+    if (this.swordless) {
+      const old = this.sword;
+      if (old && old !== mesh) { old.removeFromParent(); forgetStainable(old); }
+      this.sword = mesh; this.meleeKind = 'sword'; this.swordless = false;
+      if (this.kit) this.kit.sword = true;
+    } else if (this.tac && this.kit && !this.kit.sword && this.meleeKind !== 'sword') {
+      mesh.removeFromParent();
+      (this.kitMeshes ??= {}).sword = mesh; this.kit.sword = true;
+    } else {
+      this.sword2 = mesh; // two blades
+      this.sword2Edge = new THREE.Vector3(-Math.cos(this.facing), 0, Math.sin(this.facing));
+    }
+    this.sfx?.weaponSwap?.('sword');
+  }
+  // A sword lying about: someone without one goes and gets it (well out of the way of the fight); a sword fighter may
+  // fetch a second. Returns { faceYaw } while busy with it, like _fetchTick.
+  _scavengeTick(dt, dist, desired) {
+    const ai = this.ai, mgr = this.mgr;
+    const second = !this.swordless && this.meleeKind === 'sword' && !this.sword2 && !this.sword?.userData.emptyHand;
+    if ((!this.swordless && !second) || this.attack || this.roll || this.swap || ai.care || ai.pluck || this.down || ai.fetch || this.impaled || ai.punish || this.tac) { ai.scav = null; return null; }
+    ai.scavCD = (ai.scavCD ?? rand(0.5, 2)) - dt;
+    let S = ai.scav;
+    if (S && !mgr.looseValid(S.item)) S = ai.scav = null;
+    if (!S) {
+      if (ai.scavCD > 0) return null;
+      ai.scavCD = rand(1, 2);
+      const R = this.swordless ? SCAVENGE_R.none : SCAVENGE_R.second;
+      let best = null, bd = R;
+      for (const it of mgr.looseSwords(true)) {
+        if (mgr._enemies.some((o) => o !== this && o.ai.scav?.item.obj === it.obj)) continue; // someone's already going for it
+        const d = Math.hypot(it.pos.x - this.position.x, it.pos.z - this.position.z);
+        if (d < bd) { bd = d; best = it; }
+      }
+      if (!best) return null;
+      if (second && Math.random() < 0.4) { ai.scavCD = rand(4, 8); return null; } // not everyone bothers with a second
+      S = ai.scav = { item: best };
+    }
+    const g = S.item.pos;
+    const dx = g.x - this.position.x, dz = g.z - this.position.z, d = Math.max(1e-4, Math.hypot(dx, dz));
+    const f = this._foeAlive() ? this.foe : null;
+    if (f && (dist < 2.6 || Math.hypot(f.position.x - g.x, f.position.z - g.z) < 2.2)) { // too hot: later
+      if (!this.swordless) { ai.scav = null; ai.scavCD = rand(2, 4); }
+      return null;
+    }
+    const yaw = Math.atan2(dx, dz);
+    if (d < FETCH_REACH) { this._startPickup({ scav: S }, yaw, d); return { faceYaw: yaw }; }
+    const sp = Math.min(4.2, d * 2) * (1 - 0.5 * this.weakness);
+    desired.set((dx / d) * sp, 0, (dz / d) * sp);
+    return { faceYaw: yaw };
+  }
+  _grabLoose(S) {
+    const mgr = this.mgr;
+    this.ai.scav = null;
+    if (!S || !mgr.looseValid(S.item) || !this.canTakeSword()) return;
+    const m = mgr.takeLooseSword(S.item);
+    if (m) this.takeSword(m);
+  }
+
   // ---- left their sword in the player: from here on it's the bow ----
   loseSword() {
     if (this.swordless) return;
+    if (this.sword2) { // the other one comes across to the right hand
+      const old = this.sword;
+      old.removeFromParent(); forgetStainable(old);
+      this.sword = this.sword2; this.sword2 = null;
+      this.block = null;
+      return;
+    }
     this.swordless = true;
     this.sword.visible = false;
     setSwordGlint(this.sword, 0);
@@ -2979,6 +3396,13 @@ export class Enemy {
       // (gibs.js lets it lie, then sinks it away; it fades and frees what's this copy's own)
       this.mgr.gibs.add(w, new THREE.Vector3(rand(-3, 3), rand(3, 6), rand(-3, 3)), { radius: 0.05, spin: rand(8, 16), contact: 0.03, flat: true, own: weaponOwn(w) });
     }
+    for (const m of [this.sword2, this.strayIn?.mesh]) {
+      if (!m?.parent) continue;
+      m.visible = true;
+      this.mgr.gibs.add(m, new THREE.Vector3(rand(-3, 3), rand(3, 6), rand(-3, 3)), { radius: 0.05, spin: rand(8, 16), contact: 0.03, flat: true, own: weaponOwn(m) });
+    }
+    if (this.strayIn) this.strayIn.socket.removeFromParent();
+    this.sword2 = null; this.strayIn = null;
     this.swordDrop = null;
     this.dispose();
   }
@@ -2999,6 +3423,126 @@ export class Enemy {
       this.sfx?.enemyPain?.(0.8);
       if (this.trauma >= 100) this.die('trauma');
     }
+  }
+
+  // ---- held on the player's blade and he just stands there: they get themselves off it ----
+  // rip: both hands on the steel, they push themselves back off the point (it stays in his hands)
+  // kickKeep: a boot in his gut sends him down, and the sword stays in them (pulled out later: maybe to keep)
+  // kickOut: a boot sends him down and the sword comes out with him
+  _offBladeTick(dt) {
+    const im = this.impaled, pl = this.mgr.player, L = pl?.lodged;
+    if (!this.alive || !im?.held || im.pinned || this.down || this.deathHeld || this.lifted || !L || L.enemy !== this || L.wall
+      || pl.state !== 'impaled' || pl.drive || this.weakness > 0.85) { if (im) im.dawdle = 0; return; }
+    im.dawdle = (im.dawdle ?? 0) + dt;
+    im.dawdleMax ??= rand(...OFF_BLADE_WAIT) * (1 + 0.8 * this.weakness);
+    if (im.dawdle < im.dawdleMax) return;
+    const r = Math.random();
+    this._startOffBlade(im.force ?? (r < 0.4 ? 'rip' : r < 0.72 ? 'kickKeep' : 'kickOut'));
+  }
+  _startOffBlade(kind) {
+    this.offBlade = { kind, t: 0, hit: false, slid: 0, done: false };
+    if (kind === 'rip') {
+      this.sfx?.enemyPain?.(0.75);
+    } else {
+      this.play('Kick_Right', { fade: 0.1, once: true, timeScale: this.actions.Kick_Right ? this.actions.Kick_Right.getClip().duration / KICK_TIME : 1, restart: true });
+      this.sfx?.enemyPain?.(0.5);
+    }
+  }
+  _updateOffBlade(dt) {
+    const ob = this.offBlade, pl = this.mgr.player, L = pl?.lodged, im = this.impaled;
+    ob.t += dt;
+    const mine = !!L && L.enemy === this && !L.wall && im;
+    const away = _v1.set(this.position.x - (pl?.position.x ?? 0), 0, this.position.z - (pl?.position.z ?? 0));
+    if (away.lengthSq() < 1e-6) away.set(Math.sin(this.facing), 0, Math.cos(this.facing)).negate();
+    away.normalize();
+    if (!ob.done) {
+      // too late (dead, nailed up), or he got there first (pulling it out, booting them off, letting go)
+      if (!this.alive || !mine || !im.held || im.pinned || pl.state !== 'impaled' || pl.drive) { this._endOffBlade(); return; }
+      if (ob.kind === 'rip') {
+        const R = OFF_BLADE_RIP;
+        this.flinchV.x += (Math.random() - 0.5) * dt * 6; this.flinchV.z += (Math.random() - 0.5) * dt * 6;
+        if (ob.t < R.strain) { if (ob.t > R.grab && !ob.gripped) { ob.gripped = true; this.sfx?.enemyPain?.(0.9); } return; }
+        // pushing themselves back off it: the sword stays where his hands hold it, they slide back along it
+        const k = smooth(R.strain, R.off, ob.t), s = k * OFF_BLADE_LEN, d = s - ob.slid;
+        if (d > 0) {
+          const { pos, quat } = pl.socketWorldPose();
+          const dir = _v2.set(0, 1, 0).applyQuaternion(quat);
+          const sock = L.socket;
+          sock.position.copy(sock.parent.worldToLocal(pos.addScaledVector(dir, -d)));
+          sock.updateMatrixWorld(true);
+          const h = _v3.copy(dir).setY(0);
+          if (h.lengthSq() > 1e-6) { h.normalize(); this.position.addScaledVector(h, d); }
+          ob.slid = s;
+          if (!ob.tore) { ob.tore = true; this.sfx?.fleshStab?.(0.6); }
+        }
+        if (ob.t < R.off) return;
+        ob.done = true;
+        const pullDir = _v2.set(0, 1, 0).applyQuaternion(pl.socketWorldPose().quat).clone();
+        pl.offYourBlade?.(this, 'rip', away.clone());
+        this.release(pullDir); // both holes gush; they stagger back off the point
+        this.trauma += 6;
+        if (this.trauma >= 100) this.die('trauma', pullDir);
+        return;
+      }
+      // the boot
+      if (ob.t < KICK_TIME * KICK_CONTACT) return;
+      ob.done = true;
+      this.sfx?.kickImpact?.(1);
+      const toP = away.clone().negate();
+      if (ob.kind === 'kickKeep') {
+        pl.offYourBlade?.(this, 'kickKeep', toP);
+        im.held = false;
+        this.sfx?.enemyPain?.(0.9);
+      } else {
+        pl.offYourBlade?.(this, 'kickOut', toP);
+        this.release(away.clone());
+      }
+      this.vel.addScaledVector(away, 1.2); // off the shove
+      return;
+    }
+    if (ob.t >= (ob.kind === 'rip' ? OFF_BLADE_RIP.end : KICK_TIME)) this._endOffBlade();
+  }
+  _endOffBlade() {
+    const ob = this.offBlade;
+    this.offBlade = null;
+    if (this.impaled) { this.impaled.dawdle = 0; this.impaled.dawdleMax = null; }
+    if (!this.alive) return;
+    if (this.impaled?.held) { // stopped before it came to anything: back to hanging on it
+      const a = this.play('HitRecieve_2', { fade: 0.15, once: true, timeScale: 0.4, restart: true });
+      this.reactT = 999;
+      if (a) a.clampWhenFinished = true;
+      return;
+    }
+    if (ob?.kind !== 'rip') this._locomotionAnim(0.25);
+    this.reactT = Math.min(this.reactT, 0.3);
+    this.ai.cooldown = Math.max(this.ai.cooldown, rand(0.3, 0.7));
+  }
+  // Both fists round the blade in front of their belly, pushing it away from them.
+  _offBladePose() {
+    const ob = this.offBlade, pl = this.mgr.player, im = this.impaled, b = this.bones;
+    if (!im || !pl?.lodged || pl.lodged.enemy !== this || !b.UpperArmL) return;
+    const k = smooth(0, OFF_BLADE_RIP.grab, ob.t) * (1 - smooth(OFF_BLADE_RIP.off, OFF_BLADE_RIP.end, ob.t));
+    if (k < 0.001) return;
+    const { quat } = pl.socketWorldPose();
+    const dir = new THREE.Vector3(0, 1, 0).applyQuaternion(quat);
+    const entry = worldPos(im.entryA);
+    const right = new THREE.Vector3(-Math.cos(this.facing), 0, Math.sin(this.facing)), fwd = new THREE.Vector3(Math.sin(this.facing), 0, Math.cos(this.facing));
+    rotateBoneWorld(b.Torso, _q1.setFromAxisAngle(right, 0.22 * k)); // bent over it
+    const seat = (u, l, wr, at, side) => {
+      gripHandle(wr, dir, k);
+      const off = fistCenter(wr).sub(worldPos(wr));
+      twoBoneIK(u, l, wr, at.sub(off), right.clone().multiplyScalar(0.8 * side).addScaledVector(UP, -0.6).addScaledVector(fwd, -0.1), k);
+      gripHandle(wr, dir, k);
+      curlFingers(wr, 1.3 * k);
+    };
+    const strain = ob.t > OFF_BLADE_RIP.grab && ob.t < OFF_BLADE_RIP.strain ? 0.006 * Math.sin(this.time * 50) : 0;
+    seat(b.UpperArmL, b.LowerArmL, b.WristL, entry.clone().addScaledVector(dir, -0.14 + strain), -1);
+    // their own weapon held low and out of the way in the other hand
+    if (this.weapon !== 'sword' || this.swordless) return;
+    const sh = worldPos(b.UpperArmR);
+    const hand = sh.addScaledVector(right, 0.12).addScaledVector(UP, -0.42).addScaledVector(fwd, 0.12);
+    twoBoneIK(b.UpperArmR, b.LowerArmR, b.WristR, hand, right.clone().multiplyScalar(0.8).addScaledVector(UP, -0.5).addScaledVector(fwd, -0.3), k);
+    this.meleeFrame = { blade: fwd.clone().multiplyScalar(0.55).addScaledVector(right, 0.35).addScaledVector(UP, -0.75).normalize(), w: k };
   }
 
   // ---- impalement: the player's blade is run through this body ----
@@ -3367,6 +3911,8 @@ export class Enemy {
     this.root.removeFromParent();
     if (this.keepWeapon !== this.sword) this.sword.removeFromParent();
     if (this.keepWeapon !== this.bow.group) this.bow.group.removeFromParent();
+    for (const m of [this.strayIn?.mesh, this.sword2]) if (m && m !== this.keepWeapon) { m.removeFromParent(); forgetStainable(m); }
+    this.strayIn = null; this.sword2 = null;
     this.nocked.removeFromParent();
     for (const [m] of this.fadeMats ?? []) m.dispose();
     for (const m of this.ownedMaterials) { m.map?.dispose(); m.dispose(); }
@@ -3443,6 +3989,8 @@ export class EnemyManager {
   reset() {
     for (const e of [...this._enemies]) { e.alive = false; e.dispose(); }
     this._enemies.length = 0;
+    for (const f of this.floorSwords ?? []) { f.obj.removeFromParent(); forgetStainable(f.obj); }
+    this.floorSwords = [];
     this.waveQueue.length = 0;
     this.nextWaveT = -1; this.factionT = { red: -1, blue: -1 };
     this.wave = 0; this.kills = 0; this.lost = { red: 0, blue: 0 };
@@ -3934,7 +4482,8 @@ export class EnemyManager {
     let everyone = this._enemies.filter((e) => e.alive && !e.fading);
     if (!everyone.length) return;
     this._assignCare(everyone);
-    everyone = everyone.filter((e) => !e.ai.care);
+    this._assignPluck(everyone);
+    everyone = everyone.filter((e) => !e.ai.care && !(e.ai.pluck && e.ai.pluck.kind !== 'self'));
     if (this.mode === 'war') { if (!this.result) this._commandWar(everyone); return; }
     for (const e of everyone) e.ai.holdPos = null;
     this._assignFoes(everyone);
@@ -4005,6 +4554,177 @@ export class EnemyManager {
     }
     for (const e of everyone) if (e.ai.care) { e.ai.role = 'care'; e.ai.engaged = false; e.ai.pending = null; e.block = null; }
   }
+  // What's stuck in e that a hand could pull out: the player's sword left in them, or a spear (yours, or one thrown
+  // in a war). null when there's nothing, or it's still held / nailed to a wall. The item: pose() (grip + direction
+  // toward the point, as it is now), entry() (where it went in), len (grip -> point), grabAlong() (where along it a
+  // hand takes hold), setSlide(s) (drawn back s metres since this item was made), finish(pullDir) (it's out).
+  stuckIn(e) {
+    const im = e.impaled;
+    if (!im || im.held || im.pinned || e.lifted || e.nailed || e.gone || !e.alive || e.remote) return null;
+    const entry = () => new THREE.Vector3().setFromMatrixPosition(im.entryA.matrixWorld);
+    const pl = this.player, L = pl?.lodged;
+    if (L && !L.wall && L.enemy === e && !L.held && L.socket.parent && pl.socketWorldPose) {
+      let slid = 0;
+      const pose = () => {
+        L.socket.updateWorldMatrix(true, false);
+        const { pos, quat } = pl.socketWorldPose();
+        return { grip: pos, dir: new THREE.Vector3(0, 1, 0).applyQuaternion(quat) };
+      };
+      return {
+        kind: 'sword', len: pl.sword?.userData.tipLocal?.y ?? 1.04, entry, pose,
+        // by the hilt; or, out of the one it's in, the blade itself as near the hilt as their arm reaches
+        grabAlong: (from = null, reach = 0) => {
+          if (!from) return -0.04;
+          const { grip, dir } = pose(), inside = grip.distanceTo(entry()) - 0.07, p = new THREE.Vector3();
+          for (let t = -0.04; t < inside; t += 0.03) if (from.distanceTo(p.copy(grip).addScaledVector(dir, t)) <= reach) return t;
+          return null;
+        },
+        valid: () => pl.lodged === L && !L.held && !L.wall && !!L.socket.parent && e.impaled === im && !im.held && !im.pinned && e.alive,
+        setSlide(s) {
+          const d = s - slid;
+          if (Math.abs(d) < 1e-6) return;
+          slid = s;
+          const { grip, dir } = pose(), sock = L.socket;
+          sock.position.copy(sock.parent.worldToLocal(grip.addScaledVector(dir, -d)));
+          sock.updateMatrixWorld(true);
+        },
+        // whoever pulls it out keeps it if they've a hand for it (a second sword, or the one they lost): yours is theirs now
+        finish(pullDir, by) {
+          e.release(pullDir);
+          if (by?.canTakeSword?.()) { const m = pl.swordTaken?.(); if (m) { by.takeSword(m); return; } }
+          pl.swordPluckedOut?.();
+        },
+      };
+    }
+    const SI = e.strayIn;
+    if (SI && SI.im === im && SI.socket.parent) {
+      let slid = 0;
+      const pose = () => {
+        SI.socket.updateWorldMatrix(true, false);
+        const pos = new THREE.Vector3(), quat = new THREE.Quaternion();
+        SI.socket.matrixWorld.decompose(pos, quat, _v5);
+        return { grip: pos, dir: new THREE.Vector3(0, 1, 0).applyQuaternion(quat), quat };
+      };
+      return {
+        kind: 'sword', len: 1.04, entry, pose,
+        grabAlong: (from = null, reach = 0) => {
+          if (!from) return -0.04;
+          const { grip, dir } = pose(), inside = grip.distanceTo(entry()) - 0.07, p = new THREE.Vector3();
+          for (let t = -0.04; t < inside; t += 0.03) if (from.distanceTo(p.copy(grip).addScaledVector(dir, t)) <= reach) return t;
+          return null;
+        },
+        valid: () => e.strayIn === SI && !!SI.socket.parent && e.impaled === im && !im.held && !im.pinned && e.alive,
+        setSlide(s) {
+          const d = s - slid;
+          if (Math.abs(d) < 1e-6) return;
+          slid = s;
+          const { grip, dir } = pose();
+          SI.socket.position.copy(SI.socket.parent.worldToLocal(grip.addScaledVector(dir, -d)));
+          SI.socket.updateMatrixWorld(true);
+        },
+        finish: (pullDir, by) => {
+          const { grip, quat } = pose();
+          e.release(pullDir);
+          e.strayIn = null;
+          SI.socket.removeFromParent();
+          SI.mesh.position.copy(grip); SI.mesh.quaternion.copy(quat); SI.mesh.updateMatrixWorld(true);
+          if (by?.canTakeSword?.()) by.takeSword(SI.mesh);
+          else this.dropSword(SI.mesh, { vel: pullDir.clone().setY(0).normalize().multiplyScalar(0.8).addScaledVector(UP, 1.2) });
+        },
+      };
+    }
+    const spears = [];
+    if (pl?.spearOut) spears.push(pl.spearOut);
+    for (const t of this.thrown ?? []) if (t.kind === 'spear') spears.push(t.obj);
+    for (const S of spears) {
+      if (S.gone || S.mode !== 'body' || S.held || S.host?.enemy !== e || S.host.im !== im || !S.socket?.parent) continue;
+      const s0 = S.slide;
+      return {
+        kind: 'spear', len: SPEAR_TIP, entry,
+        pose: () => { const p = S.pose(); return { grip: p.grip, dir: p.dir }; },
+        grabAlong: () => Math.max(0, S.pose().grip.distanceTo(entry()) - 0.38), // the shaft just outside the body
+        valid: () => !S.gone && S.mode === 'body' && !S.held && S.host?.enemy === e && e.impaled === im && !im.held && !im.pinned && e.alive,
+        setSlide(s) { S.slide = s0 + s; S.place(); },
+        finish(pullDir) {
+          // dropped: it falls aside and clatters down (whoever owns it can pick it up again)
+          const p = S.pose();
+          S.releaseAll(pullDir);
+          S.slide = 0;
+          S.harmless = true;
+          const side = new THREE.Vector3().crossVectors(p.dir, UP).normalize().multiplyScalar(rand(-0.8, 0.8));
+          S.throw(p.grip, pullDir.clone().setY(0).normalize().multiplyScalar(1.2).addScaledVector(UP, 1.1).add(side));
+          S.dir.copy(p.dir);
+          S.place();
+        },
+      };
+    }
+    return null;
+  }
+
+  // The hilt within reach of their free hand (the left; the right if there's a bow in the left), in front of them.
+  _canReachStuck(e, item) {
+    const b = e.bones, bow = e.weapon === 'bow';
+    const up = bow ? b.UpperArmR : b.UpperArmL, lo = bow ? b.LowerArmR : b.LowerArmL, wr = bow ? b.WristR : b.WristL;
+    if (!up || !lo || !wr) return false;
+    const { grip, dir } = item.pose();
+    const fwd = _v4.set(Math.sin(e.facing), 0, Math.cos(e.facing));
+    if (fwd.dot(_v5.copy(grip).sub(e.position).setY(0)) < 0.05) return false; // the hilt's in their back: someone else has to
+    return this._selfGrab(e, item) != null;
+  }
+  // Where along it their own free hand can take hold (null: nowhere).
+  _selfGrab(e, item) {
+    const b = e.bones, bow = e.weapon === 'bow';
+    const up = bow ? b.UpperArmR : b.UpperArmL, lo = bow ? b.LowerArmR : b.LowerArmL, wr = bow ? b.WristR : b.WristL;
+    if (!up || !lo || !wr) return null;
+    return item.grabAlong(worldPos(up), armLength(up, lo, wr) + 0.1); // (+ the fist, and the lean into it)
+  }
+
+  // Every half second: anyone with a blade or spear left in them goes for it after a moment (a sword they can reach),
+  // or the nearest free teammate comes and pulls it out (a spear, a sword in the back, someone lying down with it).
+  _assignPluck(everyone) {
+    const H = {};
+    const threat = (e) => { let d = Infinity; for (const h of (H[e.faction] ??= this._hostileUnits(e.faction))) d = Math.min(d, flatDist(h.position, e.position)); return d; };
+    for (const e of everyone) {
+      const J = e.ai.pluck;
+      if (!J || J.kind === 'self') continue;
+      const P = J.partner;
+      if (!P?.alive || P.gone || P.ai.pluck?.partner !== e) { this.endPluck(e, true); continue; }
+      if (J.kind === 'help' && !J.started && (threat(e) < PLUCK_ABORT || e.down || e.impaled)) this.endPluck(e, true);
+    }
+    for (const e of everyone) {
+      if (!e.impaled) { e.ai.pluckAt = 0; continue; }
+      if (e.ai.pluck) continue;
+      const item = this.stuckIn(e);
+      if (!item) continue;
+      if (!e.ai.pluckAt) { e.ai.pluckAt = this.time + rand(...PLUCK_WAIT) * (1 + e.weakness); continue; }
+      if (this.time < e.ai.pluckAt) continue;
+      if (item.kind === 'sword' && !e.down && !e.attack && !e.roll && e.reactT <= 0 && this._canReachStuck(e, item)) {
+        if (e.ai.care) this.endCare(e, true);
+        e.ai.pluck = { kind: 'self', item, t: 0 };
+        continue;
+      }
+      let m = null, md = PLUCK_HELP_R;
+      for (const o of everyone) {
+        if (o === e || o.faction !== e.faction || o.ai.pluck || o.ai.care || o.ai.punish || o.impaled || o.down || o.lifted || o.air || o.nailed
+          || o.spawnIn || o.attack || o.roll || o.weakness > 0.6) continue;
+        const d = flatDist(o.position, e.position);
+        if (d < md && threat(o) > PLUCK_ABORT + 1.5) { md = d; m = o; }
+      }
+      if (!m) continue;
+      if (e.ai.care) this.endCare(e, true);
+      e.ai.pluck = { kind: 'patient', partner: m, t: 0 };
+      m.ai.pluck = { kind: 'help', partner: e, item, t: 0 };
+      m.ai.role = 'pluck'; m.ai.engaged = false; m.ai.pending = null; m.block = null;
+    }
+  }
+  endPluck(e, interrupted = false) {
+    const J = e.ai.pluck;
+    if (!J) return;
+    e.ai.pluck = null;
+    if (interrupted && e.impaled) e.ai.pluckAt = this.time + rand(1.2, 2.5); // have another go in a moment
+    if (J.partner?.ai.pluck?.partner === e) this.endPluck(J.partner, interrupted);
+  }
+
   endCare(e, interrupted = false) {
     const c = e.ai.care;
     if (!c) return;
@@ -4348,7 +5068,82 @@ export class EnemyManager {
     this.gibs.update(dt);
     this.healFx.update(dt);
     this.updateThrown(dt);
+    this._updateFloorSwords(dt);
     this._updateLitter(dt);
+  }
+
+  // ---- swords lying loose: dropped by the dead, pulled out of someone and let fall, yours left on the ground ----
+  // looseSwords(steal): what's lying there to be picked up ({ obj, pos, ... } items for takeLooseSword); with steal,
+  // the player's own sword lying on the ground too.
+  dropSword(obj, { vel = null, lie = SWORD_LIE } = {}) {
+    const F = (this.floorSwords ??= []);
+    if (!obj.parent) this.scene.add(obj);
+    obj.visible = true;
+    F.push({ obj, vel: vel ? vel.clone() : null, landed: !vel, t: 0, lie,
+      axis: new THREE.Vector3(rand(-1, 1), rand(-0.3, 0.3), rand(-1, 1)).normalize(), spin: rand(5, 9), restQ: null });
+  }
+  _updateFloorSwords(dt) {
+    const F = this.floorSwords;
+    if (!F?.length) return;
+    for (const f of F) {
+      const o = f.obj;
+      if (f.landed) {
+        if (f.restQ) { o.quaternion.slerp(f.restQ, Math.min(1, dt * 12)); o.updateMatrixWorld(true); }
+        if ((f.t += dt) > f.lie) { f.done = true; this.discardWeapon(o, { wait: 0 }); }
+        continue;
+      }
+      f.vel.y -= 9.81 * dt;
+      o.position.addScaledVector(f.vel, dt);
+      o.quaternion.premultiply(_q1.setFromAxisAngle(f.axis, f.spin * dt));
+      const g = this.world.heightAt(o.position.x, o.position.z);
+      if (o.position.y < g + 0.03) {
+        o.position.y = g + 0.03;
+        f.landed = true;
+        f.restQ = new THREE.Quaternion().setFromAxisAngle(UP, Math.random() * Math.PI * 2).multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2));
+        this.audio?.at?.(o.position)?.swordHit?.('stone', 0.3);
+      }
+      o.updateMatrixWorld(true);
+    }
+    if (F.some((f) => f.done)) this.floorSwords = F.filter((f) => !f.done);
+  }
+  looseSwords(steal = false) {
+    const out = [];
+    for (const f of this.floorSwords ?? []) if (f.landed && !f.done) out.push({ obj: f.obj, pos: f.obj.position, floor: f });
+    for (const e of this._enemies) {
+      const d = e.swordDrop;
+      if (!e.alive && !e.fading && d && d.kind === 'sword' && d.landed && !d.wall && !d.discarded) out.push({ obj: d.obj, pos: d.obj.position, enemy: e, drop: d });
+    }
+    const pl = this.player;
+    if (steal && pl?.swordLoose && !pl.swordLoose.fall && !pl.swordGone && !pl.ghost) out.push({ obj: pl.sword, pos: pl.swordLoose.pos, player: true });
+    return out;
+  }
+  looseValid(it) {
+    if (it.floor) return !it.floor.done && (this.floorSwords ?? []).includes(it.floor);
+    if (it.drop) return it.enemy.swordDrop === it.drop && !it.drop.discarded && !it.enemy.fading;
+    if (it.player) { const pl = this.player; return !!pl?.swordLoose && !pl.swordGone && pl.sword === it.obj; }
+    return false;
+  }
+  // Off the ground and into someone's hand: the mesh (null if it's gone).
+  takeLooseSword(it) {
+    if (!this.looseValid(it)) return null;
+    if (it.floor) { it.floor.done = true; this.floorSwords = this.floorSwords.filter((f) => f !== it.floor); return it.obj; }
+    if (it.drop) {
+      const e = it.enemy;
+      e.swordDrop = null;
+      const empty = new THREE.Group(); // (what the corpse "holds" now: nothing)
+      empty.userData.tipLocal = new THREE.Vector3(0, 1.04, 0);
+      empty.userData.emptyHand = true;
+      e.sword = empty;
+      return it.obj;
+    }
+    if (it.player) return this.player.swordTaken?.() ?? null;
+    return null;
+  }
+  // A sword stays in e's body (the player picked up another and left his in them): it's theirs now.
+  leaveInBody(e, mesh, socket) {
+    if (!e || e.gone || !e.impaled) { socket.removeFromParent(); this.dropSword(mesh, { vel: new THREE.Vector3(0, 0.5, 0) }); return; }
+    if (e.strayIn) { e.strayIn.socket.removeFromParent(); this.dropSword(e.strayIn.mesh, { vel: new THREE.Vector3(0, 0.5, 0) }); }
+    e.strayIn = { mesh, socket, im: e.impaled };
   }
 
   get enemies() { return this._enemies; }

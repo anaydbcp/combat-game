@@ -78,13 +78,18 @@ const PIN_EXTRA = 0.1;         // the blade is driven this much deeper into them
 const PIN_DRIVE_TIME = 0.34;
 // Booted off an enemy's blade: flat on your back, then up again (move / jump gets you up sooner).
 const DOWN_MIN = 1.0, DOWN_MAX = 2.6;
+// On the ground: C rolls you away (the clearest way out, away from them) and you come up running.
+const ESCAPE_FROM = 0.3;       // the roll is picked up this far in (you're already on the ground)
+const ESCAPE_AFTER = 0.45;     // seconds on the ground before you can roll away
+const ESCAPE_RUN = 0.8;        // seconds of running out of it, even with no key held
 export const MAX_BLOOD = 100;
 
 // An enemy's sword left in you (they kicked you off it, or died holding it): R pulls it out, a bit more each press.
 const BLADE_PULLS = 1;         // one effortful wrench gets it out
 const BLADE_PULL_CD = 0.55;
 const BLADE_PULL_TIME = 0.85;
-const LODGED_SPEED = 1.6;      // you can stagger about with it in you, nothing more
+const LODGED_SPEED = 3.0;      // you can still run with it in you (weak, no weapon)...
+const LODGED_SPRINT = 4.3;     // ...just not well
 const LODGED_BLEED = 1.6;      // blood per second while it's in
 const PICKUP_RANGE = 1.8;
 
@@ -307,11 +312,11 @@ export class Player {
   }
   get spearAway() { return !!this.spearOut && !this.spearOut.held; }
   // The sword is out of the player's hands: lodged in a body, or lying on the ground.
-  get swordAway() { return !!((this.lodged && !this.lodged.held) || this.swordLoose); }
+  get swordAway() { return !!((this.lodged && !this.lodged.held) || this.swordLoose || this.swordGone); }
   get invulnerable() {
     if (this.state !== 'roll') return false;
     const u = this.stateTime / ROLL_DURATION;
-    return u >= ROLL_IFRAMES[0] && u <= ROLL_IFRAMES[1];
+    return u >= ROLL_IFRAMES[0] && u <= ROLL_IFRAMES[1] + (this.escape ? 0.12 : 0);
   }
   get blocking() { return this.state === 'block' && this.stateTime >= 0.03 && this.stateTime <= BLOCK_WINDOW; }
 
@@ -380,6 +385,8 @@ export class Player {
   get pickupTarget() {
     const c = [];
     if (this.retrievable) c.push(['sword', this.swordGripWorld().setY(this.position.y).distanceTo(this.position)]);
+    const fs = this.floorSword;
+    if (fs) c.push(['floorSword', fs.d]);
     if (this.spearRetrievable) c.push(['spear', this.spearOut.distanceTo(this.position)]);
     if (this.hammerRetrievable) c.push(['hammer', this.hammerOut.distanceTo(this.position)]);
     if (!c.length) return null;
@@ -388,8 +395,67 @@ export class Player {
   }
 
   // F: take back a lost weapon whatever you're holding (it's in your hands afterwards).
+  // A sword lying on the ground (one of the fallen's, or one let drop) in reach, while yours isn't in your hands.
+  get floorSword() {
+    const E = this.enemies;
+    if (!this.swordAway || this.state !== 'move' || this.impaledBy || this.ghost || !E?.looseSwords) return null;
+    let best = null, bd = RETRIEVE_RANGE;
+    for (const it of E.looseSwords(false)) {
+      const d = Math.hypot(it.pos.x - this.position.x, it.pos.z - this.position.z);
+      if (d < bd) { bd = d; best = { it, d }; }
+    }
+    return best;
+  }
+
+  // F on a sword lying there: it's yours now. Your own is left to the world: in someone's body it's theirs (they may
+  // pull it out and keep it), on the ground or in a wall it lies there a while and is gone.
+  takeFloorSword(fs) {
+    const E = this.enemies, mesh = fs && E?.takeLooseSword(fs.it);
+    if (!mesh) return;
+    const old = this.sword;
+    setWeaponXray(old, false);
+    setSwordGlint(old, 0);
+    if (this.swordGone) { old.removeFromParent(); }
+    else if (this.lodged) {
+      const L = this.lodged;
+      this.lodged = null;
+      if (!L.wall && L.enemy && !L.enemy.gone) E.leaveInBody(L.enemy, old, L.socket);
+      else { L.socket.removeFromParent(); E.discardWeapon(old, { wall: true, wait: 40 }); }
+    } else if (this.swordLoose) {
+      this.swordLoose = null;
+      E.dropSword(old);
+    }
+    this.sword = mesh;
+    mesh.visible = true;
+    if (!mesh.parent) this.scene.add(mesh);
+    this.swordGone = false;
+    this.emit('swap', { weapon: 'sword' });
+  }
+
+  // An enemy has kept your sword (pulled it out of themselves / a teammate, or picked it up off the ground). Returns
+  // the mesh, now theirs. You're left with nothing in that hand until you pick a sword up (or respawn).
+  swordTaken() {
+    const old = this.sword;
+    if (this.lodged) { this.lodged.socket.removeFromParent(); this.lodged = null; }
+    this.swordLoose = null;
+    setWeaponXray(old, false);
+    setSwordGlint(old, 0);
+    const s = createSword();
+    s.visible = false;
+    this.scene.add(s);
+    this.sword = s;
+    this.swordGone = true;
+    this.emit('swordTaken');
+    return old;
+  }
+
   pickUp(w) {
     this.pendingWeapon = null;
+    if (w === 'floorSword') {
+      if (this.weapon !== 'sword') this.equip('sword');
+      if (this.weapon === 'sword') this.takeFloorSword(this.floorSword);
+      return;
+    }
     if (w !== this.weapon) this.equip(w);
     if (this.weapon !== w) return;
     if (w === 'sword') this.retrieveSword();
@@ -400,6 +466,7 @@ export class Player {
   // ---------- state entries ----------
   startRoll(dir, input) {
     const wasAiming = this.aiming;
+    this.escape = false;
     this.setState('roll');
     this.aiming = false;
     this.draw = 0;
@@ -414,6 +481,65 @@ export class Player {
     this.upper.play('Roll', { fade: 0.12, once: true, timeScale: ts, restart: true });
     this.lower.play('Roll', { fade: 0.12, once: true, timeScale: ts, restart: true });
     this.emit('roll');
+  }
+
+  // C on the ground: roll out of it the clearest way (away from whoever's on you, not into a tree or a wall; the
+  // way you're pushing if that's good too) and come up running.
+  startEscapeRoll(move, ctx, world) {
+    const dir = this.escapeDir(move, ctx, world);
+    const yaw = Math.atan2(dir.x, dir.z);
+    this.facing = yaw; this.targetFacing = yaw;
+    this.root.rotation.y = yaw;
+    this.down = null;
+    this.setState('roll');
+    this.escape = true;
+    this.queued = null; this.melee = null;
+    this.rollDir.copy(dir);
+    this.rollEntrySpeed = 2.5;
+    this.stateTime = ROLL_DURATION * ESCAPE_FROM; // already down there: picked up from the tumble
+    const ts = this.actionDuration('Roll') / ROLL_DURATION;
+    for (const L of [this.upper, this.lower]) {
+      const a = L.play('Roll', { fade: 0.08, once: true, timeScale: ts, restart: true });
+      if (a) a.time = a.getClip().duration * ESCAPE_FROM;
+    }
+    if (this.rag?.active) this.rag.beginRecover(0.22, { turn: false }); // from how you lie into the roll
+    if (this.impaledBy) { this.blood = Math.max(BLEED_FLOOR, this.blood - 4); this.sinceHurt = 0; } // rolling on a blade through you
+    this.emit('roll');
+  }
+
+  escapeDir(move, ctx, world) {
+    const foes = [];
+    const E = ctx?.enemies;
+    for (const e of E?.enemies ?? []) {
+      if (!e.alive || e.gone || e.down || (E.playerHostileTo && !E.playerHostileTo(e))) continue;
+      if (e.position.distanceTo(this.position) < 12) foes.push(e.position);
+    }
+    const d = new THREE.Vector3(), p = new THREE.Vector3();
+    let best = this.forwardVec().negate(), bestS = -Infinity;
+    for (let i = 0; i < 24; i++) {
+      const yaw = (i / 24) * Math.PI * 2;
+      d.set(Math.sin(yaw), 0, Math.cos(yaw));
+      let s = 0;
+      // a tree, rock or the wall in the way: a short roll into it is no escape
+      for (let t = 0.5; t <= 3.5; t += 0.5) {
+        p.copy(this.position).addScaledVector(d, t);
+        let blocked = !!world?.outside?.(p);
+        if (!blocked) for (const c of world?.colliders ?? []) if ((p.x - c.x) ** 2 + (p.z - c.z) ** 2 < (c.r + 0.4) ** 2) { blocked = true; break; }
+        if (blocked) { s -= 7 * (1 - t / 4.5); break; }
+      }
+      // away from them: the nearer they are the more they count; don't roll past anyone
+      p.copy(this.position).addScaledVector(d, 3);
+      for (const f of foes) {
+        const dx = f.x - this.position.x, dz = f.z - this.position.z, r = Math.max(0.3, Math.hypot(dx, dz));
+        const w = 1 / Math.max(1, r * 0.45);
+        s -= ((dx * d.x + dz * d.z) / r) * 3 * w;
+        s += Math.min(Math.hypot(f.x - p.x, f.z - p.z), 5) * 0.5 * w;
+      }
+      if (move.lengthSq() > 0) s += 1.6 * d.dot(move);
+      s += Math.random() * 0.05;
+      if (s > bestS) { bestS = s; best = d.clone(); }
+    }
+    return best;
   }
 
   startMelee(move, keys, state, extra = {}) {
@@ -612,7 +738,8 @@ export class Player {
     this.sinceHurt = 0;
     this.emit('ripFree');
     if (this.blood <= 0) { this.die(); return; }
-    this.stagger(enemy.position.clone().sub(this.position).setY(0).normalize(), 2.6, 0.7);
+    // the blade comes out and you go over backwards: on the ground until you get up (Space) or roll away (C)
+    this.knockDown(this.position.clone().sub(enemy.position).setY(0), { stay: true });
   }
 
   // Booted off the enemy's blade: it comes out as you're shoved away, and you go down.
@@ -624,14 +751,15 @@ export class Player {
     this.sinceHurt = 0;
     this.emit('kicked');
     if (this.blood <= 0) { this.die(); return; }
-    this.knockDown(dir);
+    this.knockDown(dir, { stay: true });
   }
 
   // hammer: flattened by a hammer — you stay down until you move (or press Space) to get up.
-  knockDown(dir, { hammer = false } = {}) {
+  // stay: you lie there until you get up (Space / move) or roll away (C).
+  knockDown(dir, { hammer = false, stay = false } = {}) {
     this.dropEverything();
     this.setState('down');
-    this.down = { phase: 'fall', lie: DOWN_MIN + Math.random() * (DOWN_MAX - DOWN_MIN), landed: false, stayDown: hammer };
+    this.down = { phase: 'fall', lie: DOWN_MIN + Math.random() * (DOWN_MAX - DOWN_MIN), landed: false, stayDown: hammer || stay };
     this.vel.set(0, 0, 0);
     this.vy = 0;
     this.upper.play('Death', { fade: 0.1, once: true, timeScale: 1.3, restart: true });
@@ -754,10 +882,11 @@ export class Player {
     this.spull = null;
     if (this.topple) { this.model.quaternion.copy(this.topple.base); this.topple = null; }
     this.rag?.stop();
-    if (this.gibbed) { this.gibbed = false; this.model.visible = true; } // blown apart last time: whole again
+    if (this.gibbed) { this.gibbed = false; this.halved = false; this.model.visible = true; } // blown apart / cut in two last time: whole again
     if (this.corpse) { this.corpse.reset(); this.corpse = null; this.model.visible = true; } // sunk away last time: back (model offset: clearSwordsOnRespawn)
     this.down = null;
     this.bandage = null; this.patchedUp = false; this.kneelW = 0;
+    this.swordGone = false; // one of theirs has yours: you come back with a sword in hand
     this.blood = MAX_BLOOD;
     this.clearSwordsOnRespawn();
     this.body?.clear();
@@ -773,6 +902,7 @@ export class Player {
   // ---------- main update ----------
   update(dt, input, cam, world, ctx) {
     if (!this.mixer) return;
+    if (ctx?.enemies) this.enemies = ctx.enemies;
     this.groundAt = world.heightAt;
     this.stateTime += dt;
     this.bowCooldown = Math.max(0, this.bowCooldown - dt);
@@ -785,6 +915,7 @@ export class Player {
     this.comboResetTimer -= dt;
     if (this.comboResetTimer <= 0 && this.state !== 'slash') this.combo = 0;
     this.lmbHeld = input.lmb ? this.lmbHeld + dt : 0;
+    this.escapeRun = Math.max(0, (this.escapeRun ?? 0) - dt);
 
     // bleeding out of open wounds; slow recovery once you've been left alone for a while
     if (this.body?.ready) {
@@ -824,8 +955,9 @@ export class Player {
       case 'move': {
         if (input.wasPressed('KeyE') && !this.airborne && this.canBandage) { this.startBandage(); break; }
         if (this.impaledBy) {
-          // a blade through you: hands on the hilt, shuffling at best
-          if (hasMove) desired.copy(move).multiplyScalar(LODGED_SPEED);
+          // a blade through you: hands on the hilt, no weapon, but you can still run for it (badly)
+          if (hasMove) desired.copy(move).multiplyScalar(sprint ? LODGED_SPRINT : LODGED_SPEED);
+          else if (this.escapeRun > 0) desired.copy(this.rollDir).multiplyScalar(LODGED_SPRINT * Math.min(1, this.escapeRun / 0.3));
           accel = this.airborne ? AIR_ACCEL : 6;
           break;
         }
@@ -850,6 +982,7 @@ export class Player {
           }
         } else if (sword && this.swordAway) {
           if (input.lmbPressed && this.retrievable) { this.retrieveSword(); break; }
+          if (input.lmbPressed && this.floorSword) { this.takeFloorSword(this.floorSword); break; }
         } else {
           if (sword && input.rmbPressed && this.blockCooldown <= 0) { this.startBlock(); break; }
           if (sword && input.lmbPressed) { this.startSlash(move); break; }
@@ -858,6 +991,7 @@ export class Player {
         const speed = this.aiming ? AIM_WALK_SPEED : sprint ? SPRINT_SPEED : this.lockYaw != null ? LOCK_WALK_SPEED : JOG_SPEED;
         this.lockStrafe = this.lockYaw != null && !sprint && !this.airborne;
         if (hasMove) desired.copy(move).multiplyScalar(speed);
+        else if (this.escapeRun > 0) desired.copy(this.rollDir).multiplyScalar(SPRINT_SPEED * Math.min(1, this.escapeRun / 0.3)); // up and running out of the roll
         accel = this.airborne ? AIR_ACCEL : this.aiming ? 8 : 9;
         break;
       }
@@ -875,13 +1009,13 @@ export class Player {
           this.rollDir.applyAxisAngle(UP, delta);
         }
         // speed: ease from entry momentum to a peak, then hand off to the exit speed (smooth in and out)
-        const exitSpeed = hasMove ? (sprint ? SPRINT_SPEED : JOG_SPEED) : 0.6;
+        const exitSpeed = hasMove ? (sprint ? SPRINT_SPEED : JOG_SPEED) : this.escape ? (this.impaledBy ? LODGED_SPRINT : SPRINT_SPEED) : 0.6;
         const ramp = THREE.MathUtils.lerp(this.rollEntrySpeed, ROLL_PEAK_SPEED, smooth(u, 0, 0.14));
         const speed = THREE.MathUtils.lerp(ramp, exitSpeed, smooth(u, 0.38, 1.0));
         const dir = this.rollDir.clone();
         if (u > ROLL_EXIT * 0.8 && hasMove) dir.lerp(move, smooth(u, ROLL_EXIT * 0.8, 1)).normalize(); // bend toward the stick on the way out
         this.vel.copy(dir).multiplyScalar(speed);
-        if (u > 0.4) {
+        if (u > 0.4 && !this.impaledBy) {
           if (input.wasPressed('KeyC')) this.queued = 'roll';
           else if (sword && input.lmbPressed) this.queued = 'slash';
           else if (sword && input.rmbPressed) this.queued = 'block';
@@ -1158,6 +1292,7 @@ export class Player {
         const dn = this.down;
         if (dn.phase === 'fall') {
           if (!dn.landed && this.stateTime > 0.55) { dn.landed = true; this.emit('downLand'); }
+          if (input.wasPressed('KeyC') && this.stateTime > ESCAPE_AFTER) { this.startEscapeRoll(move, ctx, world); break; }
           const wantUp = hasMove || input.wasPressed('Space');
           // flattened by a hammer: you lie there until you try to get up
           if ((this.stateTime > dn.lie && !dn.stayDown) || (wantUp && this.stateTime > DOWN_MIN)) {
@@ -1217,7 +1352,7 @@ export class Player {
       && S.distanceTo(this.position) < SPEAR_REACH && S.pose().grip.y - this.position.y < 2.1;
     this.spearAwayText = !S ? '' : S.mode === 'flight' ? '' : S.mode === 'body' ? 'YOUR SPEAR IS STUCK IN THEM'
       : S.mode === 'ground' ? (S.lying ? 'YOUR SPEAR IS ON THE GROUND' : 'YOUR SPEAR IS IN THE GROUND') : 'YOUR SPEAR IS STUCK IN THE WALL';
-    this.retrievable = this.swordAway && this.state === 'move' && !this.impaledBy && this.swordGripWorld().distanceTo(this.position.clone().setY(this.swordGripWorld().y)) < RETRIEVE_RANGE;
+    this.retrievable = this.swordAway && !this.swordGone && this.state === 'move' && !this.impaledBy && this.swordGripWorld().distanceTo(this.position.clone().setY(this.swordGripWorld().y)) < RETRIEVE_RANGE;
 
     this.updateFacing(dt, hasMove, cam);
     this.root.rotation.y = this.facing;
@@ -1269,6 +1404,7 @@ export class Player {
   exitRoll(move, input) {
     const q = this.queued;
     this.queued = null;
+    if (this.escape) { this.escape = false; this.escapeRun = ESCAPE_RUN; } // up off the ground: running
     this.setState('move');
     this.nextFade = 0.3;
     if (q === 'roll') this.startRoll(move, input);
@@ -1562,14 +1698,36 @@ export class Player {
   // you respawn (the pieces lie there a while, then sink away: gibs.js).
   explode(dir = new THREE.Vector3(0, -1, 0), power = 1, gibs = this.gibs) {
     if (this.gibbed || !this.model) return;
+    const host = this.gibHost();
+    const at = gibs?.explode(host, dir, power) ?? this.position.clone().setY(this.position.y + 0.9);
+    this.afterGibbed(dir, at, gibs);
+  }
+
+  // Cut in half at the waist (two blades torn out through you, or a two-sword scissor cut when you're weak): dead,
+  // the halves fall apart and pump blood (gibs.js halve). across: the cut's sideways direction. o: { from, y }
+  halve(across, gibs = this.gibs, { from = null, y = null } = {}) {
+    if (this.gibbed || !this.model || !gibs?.halve) return;
+    this.rag?.stop();
+    const fall = from ? this.position.clone().sub(from).setY(0) : null; // the top half goes over away from them
+    const host = this.gibHost();
+    const at = gibs.halve(host, { y, across, fall: fall && fall.lengthSq() > 1e-6 ? fall.normalize() : null });
+    this.halved = true;
+    this.afterGibbed(across.clone().setY(-0.3), at, gibs);
+    this.emit('halved', { point: at });
+  }
+
+  gibHost() {
     const host = {
       root: this.root, position: this.position,
-      bones: { Abdomen: this.model.getObjectByName('Abdomen') },
+      bones: { Abdomen: this.model.getObjectByName('Abdomen'), Hips: this.model.getObjectByName('Hips'), Chest: this.model.getObjectByName('Chest') },
       skinned: [],
     };
     this.model.traverse((o) => { if (o.isSkinnedMesh && o.visible) host.skinned.push(o); });
     this.root.updateMatrixWorld(true);
-    const at = gibs?.explode(host, dir, power) ?? this.position.clone().setY(this.position.y + 0.9);
+    return host;
+  }
+
+  afterGibbed(dir, at, gibs) {
     // whatever was in your hands (or lying beside you) flies too; a spear through you comes out with the pieces
     const g = gibs;
     const fling = (obj) => {
@@ -1805,13 +1963,13 @@ export class Player {
     this.placeSpear();
     this.placeHammer();
     // only the weapon in hand is shown (nothing slung on the back); one that's out in the world stays visible
-    this.sword.visible = inHand || this.swordAway;
+    this.sword.visible = (inHand || this.swordAway) && !this.swordGone;
     this.bow.group.visible = bowActive;
     this.spear.visible = (this.weapon === 'spear' && !this.impaledBy) || !!this.spearOut;
     this.hammer.visible = (this.weapon === 'hammer' && !this.impaledBy) || !!this.hammerOut;
     // a lost weapon glows through everything so you can find it
     const t = performance.now() / 1000;
-    setWeaponXray(this.sword, this.swordAway, t);
+    setWeaponXray(this.sword, this.swordAway && !this.swordGone, t);
     setWeaponXray(this.spear, !!this.spearOut && !this.spearOut.held && this.spearOut.mode !== 'flight', t);
     setWeaponXray(this.hammer, !!this.hammerOut && this.hammerOut.mode !== 'flight', t);
     if (this.gibbed) { // blown apart: nothing left to hold anything (what was in hand flew off as a piece)
@@ -1821,9 +1979,15 @@ export class Player {
       this.bow.group.visible = false;
     }
 
-    if (this.swordAway) {
+    if (this.swordAway && !this.swordGone) {
       // lodged in a body (follows its bone) or lying on the ground
-      const pose = this.lodged ? this.socketWorldPose() : this.swordLoose;
+      let pose = this.lodged ? this.socketWorldPose() : this.swordLoose;
+      const F = !this.lodged && pose.fall;
+      if (F) { // pulled out and let go: it falls (and turns flat) on the way down
+        const k = Math.min(1, (performance.now() - F.t0) / 380);
+        pose = { pos: F.pos.clone().lerp(pose.pos, k * k), quat: F.quat.clone().slerp(pose.quat, Math.min(1, k * 1.3)) };
+        if (k >= 1) this.swordLoose.fall = null;
+      }
       this.sword.position.copy(pose.pos);
       this.sword.quaternion.copy(pose.quat);
       this.sword.updateMatrixWorld(true);
@@ -2229,6 +2393,31 @@ export class Player {
     this.emit('letGo');
   }
 
+  // The one on your blade got off it themselves (enemy.js _updateOffBlade). dir: the way you're sent.
+  //   rip: they pushed themselves back off the point; it's still in your hands
+  //   kickKeep: booted off it and down you go; the sword stays in them
+  //   kickOut: booted off it and down you go, the sword coming out with you
+  offYourBlade(enemy, kind, dir) {
+    const L = this.lodged;
+    if (!L || L.enemy !== enemy || L.wall || this.state === 'dead') return;
+    if (kind === 'kickKeep') {
+      L.held = false;
+      this.drive = null; this.melee = null;
+      this.emit('letGo');
+    } else {
+      const hs = this.currentHeldSword();
+      L.socket.removeFromParent();
+      this.lodged = null;
+      this.heldSword = hs;
+      this.drive = null; this.melee = null;
+      if (kind === 'rip') { this.emit('pullOut'); this.startRecover(); return; }
+    }
+    this.emit('kicked');
+    this.blood = Math.max(BLEED_FLOOR, this.blood - 3);
+    this.sinceHurt = 0;
+    this.knockDown(dir);
+  }
+
   letGoOfSword() {
     if (!this.lodged) return;
     this.lodged.held = false;
@@ -2265,6 +2454,18 @@ export class Player {
     this.lodged.socket.removeFromParent();
     this.lodged = null;
     this.swordLoose = { pos: new THREE.Vector3(pos.x, this.groundAt?.(pos.x, pos.z) ?? pos.y, pos.z).addScaledVector(UP, 0.03), quat: new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z)) };
+  }
+
+  // An enemy pulled the sword out of themselves (or a teammate did): it drops from their hand onto the ground there.
+  swordPluckedOut() {
+    const L = this.lodged;
+    if (!L || L.wall || L.held) return false;
+    L.socket.updateWorldMatrix(true, false);
+    const { pos, quat } = this.socketWorldPose();
+    this.dropLooseSword();
+    this.swordLoose.fall = { pos, quat, t0: performance.now() };
+    this.emit('swordPlucked', { point: pos.clone() });
+    return true;
   }
 
   // ---------- the spear ----------
@@ -2830,8 +3031,10 @@ export class Player {
   }
 
   // Kneeling on the right knee, left foot planted; hands working round the part being bound.
+  // Also: run through and held on an enemy's blade, you go down on your knees (unless they're driving you onto a wall).
   applyKneelPose(dt) {
-    const want = this.state === 'bandage' && this.bandage?.phase !== 'rise' ? 1 : 0;
+    const sk = this.state === 'skewered' && !this.skewer?.pinned && !this.skewer?.drive;
+    const want = (this.state === 'bandage' && this.bandage?.phase !== 'rise') || sk ? 1 : 0;
     this.kneelW = (this.kneelW ?? 0) + (want - (this.kneelW ?? 0)) * (1 - Math.exp(-dt * (want ? 6 : 5)));
     const k = this.kneelW;
     if (this.modelBase) this.model.position.y = this.modelBase.pos.y - (KNEEL_DROP * smooth(k, 0, 1) + (this.corpse?.depth ?? 0)) / (this.root.scale.y || 1); // (+ a body sinking away)
@@ -2848,9 +3051,9 @@ export class Player {
     const hipR = worldPos(bone('UpperLegR')), hipL = worldPos(bone('UpperLegL'));
     legs('R', hipR.clone().addScaledVector(fwd, -0.5).addScaledVector(right, 0.04).setY(g + 0.1), fwd.clone().addScaledVector(UP, -0.4)); // knee down on the dirt
     legs('L', hipL.clone().addScaledVector(fwd, 0.38).addScaledVector(right, -0.06).setY(g + 0.09), fwd.clone().addScaledVector(UP, 0.6)); // foot planted, knee up
-    // lean in over the work
+    // lean in over the work (or doubled over the steel in you)
     const b = this.ik;
-    rotateBoneWorld(b.torso, new THREE.Quaternion().setFromAxisAngle(right, -0.28 * k));
+    rotateBoneWorld(b.torso, new THREE.Quaternion().setFromAxisAngle(right, (sk ? -0.2 : -0.28) * k));
   }
 
   // Your weapon set down beside you while your hands are busy.
