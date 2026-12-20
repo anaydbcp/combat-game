@@ -9,7 +9,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
-import { rotateBoneWorld, twoBoneIK, armLength, curlFingers, worldPos, gripHandle, fistCenter, LEG_HINGE } from './ik.js';
+import { rotateBoneWorld, twoBoneIK, armLength, curlFingers, worldPos, gripHandle, fistCenter, LEG_HINGE, legIK } from './ik.js';
 import { HealFx } from './bandage.js';
 import { createSword, createBow, createArrowMesh, setSwordGlint, SOCKETS, createSpear, createHammer, SPEAR_TIP, HAMMER_HEAD } from './weapons.js';
 import { POKE, TRIPLE, THROW as SPEAR_THROW, THROW_RELEASE as SPEAR_THROW_RELEASE, LooseSpear } from './spear.js';
@@ -468,6 +468,8 @@ export class Enemy {
     // other people's blood lands on them too (fewer stains kept than on the player: there are a lot of them)
     this.stains = new BodyStains(this.gore, null, this, { maxSplats: 30, maxRuns: 6, perFlush: 6 });
     this.procSaved = ['Abdomen', 'Torso', 'Chest', 'Head'].filter((n) => this.bones[n]).map((n) => [this.bones[n], this.bones[n].quaternion.clone()]);
+    // the feet hang off the Root on this rig and the leg IK moves them; idle clips don't key them, so put them back
+    this.feetSaved = ['FootL', 'FootR'].map((n) => model.getObjectByName(n)).filter(Boolean).map((b) => [b, b.position.clone(), b.quaternion.clone()]);
     // arms (and fingers) are posed procedurally while attacking
     for (const n of ['UpperArmL', 'UpperArmR']) {
       this.bones[n]?.traverse((o) => { if (!this.procSaved.some(([b]) => b === o)) this.procSaved.push([o, o.quaternion.clone()]); });
@@ -580,8 +582,10 @@ export class Enemy {
     if (!frozen) {
       // undo last frame's procedural offsets (some clips don't key these bones, so they would accumulate)
       for (const [bone, q] of this.procSaved) bone.quaternion.copy(q);
+      if (!rag) for (const [bone, p, q] of this.feetSaved) { bone.position.copy(p); bone.quaternion.copy(q); }
       if (!settled) this.mixer.update(dt);
       for (const [bone, q] of this.procSaved) q.copy(bone.quaternion);
+      if (!rag) for (const [bone, p, q] of this.feetSaved) { p.copy(bone.position); q.copy(bone.quaternion); }
     }
     this._moveRoot(dt);
     this.root.updateMatrixWorld(true);
@@ -2405,8 +2409,8 @@ export class Enemy {
     const right = new THREE.Vector3(-Math.cos(this.facing), 0, Math.sin(this.facing));
     const g = this.position.y;
     const hipR = worldPos(b.UpperLegR), hipL = worldPos(b.UpperLegL);
-    twoBoneIK(b.UpperLegR, b.LowerLegR, b.FootR, hipR.addScaledVector(fwd, -0.5).addScaledVector(right, 0.04).setY(g + 0.1), fwd.clone().addScaledVector(UP, -0.4), k, LEG_HINGE.R);
-    twoBoneIK(b.UpperLegL, b.LowerLegL, b.FootL, hipL.addScaledVector(fwd, 0.38).addScaledVector(right, -0.06).setY(g + 0.09), fwd.clone().addScaledVector(UP, 0.6), k, LEG_HINGE.L);
+    legIK(b.UpperLegR, b.LowerLegR, b.FootR, hipR.addScaledVector(fwd, -0.5).addScaledVector(right, 0.04).setY(g + 0.1), fwd.clone().addScaledVector(UP, -0.4), k, LEG_HINGE.R);
+    legIK(b.UpperLegL, b.LowerLegL, b.FootL, hipL.addScaledVector(fwd, 0.38).addScaledVector(right, -0.06).setY(g + 0.09), fwd.clone().addScaledVector(UP, 0.6), k, LEG_HINGE.L);
     if (b.Torso) rotateBoneWorld(b.Torso, _q1.setFromAxisAngle(right, (this.ai.care?.kind === 'medic' ? -0.38 : -0.18) * k));
   }
 
@@ -3870,12 +3874,12 @@ export class Enemy {
 
   colliders(out) {
     if (this.lifted || this.air) return;
-    if (this.alive) { out.push({ x: this.position.x, z: this.position.z, r: 0.32 }); return; }
+    if (this.alive) { out.push({ x: this.position.x, z: this.position.z, r: 0.32, owner: this }); return; }
     for (const [n, r] of [['Hips', 0.26], ['Chest', 0.24], ['Head', 0.18]]) {
       const b = this.bones[n];
       if (!b) continue;
       _v1.setFromMatrixPosition(b.matrixWorld);
-      out.push({ x: _v1.x, z: _v1.z, r });
+      out.push({ x: _v1.x, z: _v1.z, r, owner: this });
     }
   }
 
@@ -4364,7 +4368,7 @@ export class EnemyManager {
     if (p.state === 'stagger' || p.state === 'pullOut' || p.state === 'impaled' || p.state === 'kick' || p.state === 'down' || p.state === 'recover' || p.state === 'skewered'
       || p.state === 'spearStuck' || p.state === 'spearPull' || p.impaledBy) return true;
     if (p.aiming) return true;
-    if (p.melee && (p.state === 'slash' || p.state === 'stab' || p.state === 'spearPoke')) return p.stateTime / p.melee.duration > p.melee.active[1] + 0.05;
+    if (p.melee && (p.state === 'slash' || p.state === 'stab' || p.state === 'spearPoke' || p.state === 'spearDive')) return p.stateTime / p.melee.duration > p.melee.active[1] + 0.05;
     if (p.melee && p.state === 'spearThrow') return p.melee.thrown || !!p.melee.hold; // wound back, aiming
     if (p.melee && p.state === 'hammerSwing') return p.stateTime / p.melee.duration > p.melee.active[1];
     if (p.state === 'hammerPick' || p.state === 'bandage') return true; // busy on one knee: come and get him

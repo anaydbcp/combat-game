@@ -70,6 +70,17 @@ const _x = new THREE.Vector3(), _y = new THREE.Vector3(), _z = new THREE.Vector3
 const _m = new THREE.Matrix4(), _inv = new THREE.Matrix4(), _q = new THREE.Quaternion(), _q2 = new THREE.Quaternion();
 const _s = new THREE.Vector3(), _t = new THREE.Vector3();
 
+// Slerp that keeps both ends' signs as given (no short-path flip): a and b are tracked continuously, so the blend
+// between two body frames never snaps round when they've turned far apart (the twist between them nearing 180°).
+function slerpKeep(a, b, t, out) {
+  let d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+  d = Math.max(-1, Math.min(1, d));
+  const th = Math.acos(d), s = Math.sin(th);
+  if (s < 1e-5) return out.copy(a).slerp(b, t);
+  const wa = Math.sin((1 - t) * th) / s, wb = Math.sin(t * th) / s;
+  return out.set(a.x * wa + b.x * wb, a.y * wa + b.y * wb, a.z * wa + b.z * wb, a.w * wa + b.w * wb).normalize();
+}
+
 // Orientation of a frame whose +Y runs along y and whose +X lies along xh (made perpendicular).
 function basisQuat(y, xh, out) {
   _y.copy(y).normalize();
@@ -232,6 +243,7 @@ export class Ragdoll {
       this.off0[i].setFromMatrixPosition(b.matrixWorld).sub(p[I.hips]);
     });
     this.hips0 = p[I.hips].clone();
+    if (this.rqPrev) for (const f in this.rqPrev) this.rqPrev[f].identity(); // Rq starts at identity: track from there
     this.pelvisQ0inv = this.B0inv.pelvis.clone();
     // velocities
     for (let i = 0; i < N; i++) {
@@ -490,13 +502,21 @@ export class Ragdoll {
   _write() {
     this._frames(this.Bq);
     const Rq = {};
-    for (const f of FRAMES) Rq[f] = this.Bq[f].clone().multiply(this.B0inv[f]);
+    // (each kept on the same side as last time: a rotation's two signs are the same turn, but a blend of two frames
+    // needs them on matching sides or the result jumps)
+    const prev = this.rqPrev ?? (this.rqPrev = {});
+    for (const f of FRAMES) {
+      const q = Rq[f] = this.Bq[f].clone().multiply(this.B0inv[f]);
+      const pq = prev[f] ?? (prev[f] = new THREE.Quaternion());
+      if (q.x * pq.x + q.y * pq.y + q.z * pq.z + q.w * pq.w < 0) q.set(-q.x, -q.y, -q.z, -q.w);
+      pq.copy(q);
+    }
     const pelvisR = Rq.pelvis;
     for (let i = 0; i < DRIVE.length; i++) {
       const [n, fr, pos, leg] = DRIVE[i];
       const bone = this.bones[n];
       const q = this.wq[i];
-      if (Array.isArray(fr)) q.copy(Rq[fr[0]]).slerp(Rq[fr[1]], fr[2]).multiply(this.Q0[i]);
+      if (Array.isArray(fr)) slerpKeep(Rq[fr[0]], Rq[fr[1]], fr[2], q).multiply(this.Q0[i]);
       else q.copy(Rq[fr]).multiply(this.Q0[i]);
       let wp = null;
       if (pos === 'rigid') wp = this.wp[i].copy(this.off0[i]).applyQuaternion(pelvisR).add(this.p[I.hips]);

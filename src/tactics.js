@@ -17,7 +17,7 @@ const rand = (a, b) => a + Math.random() * (b - a);
 const clamp = THREE.MathUtils.clamp;
 const angleDelta = (a, b) => { let d = (b - a) % (Math.PI * 2); if (d > Math.PI) d -= Math.PI * 2; if (d < -Math.PI) d += Math.PI * 2; return d; };
 const _r = new THREE.Vector3(), _side = new THREE.Vector3(), _h = new THREE.Vector3();
-const ATTACK_STATES = new Set(['slash', 'stab', 'stabCharge', 'spearPoke', 'hammerSwing', 'hammerDive', 'spearThrow', 'hammerThrow']);
+const ATTACK_STATES = new Set(['slash', 'stab', 'stabCharge', 'spearPoke', 'hammerSwing', 'hammerDive', 'spearDive', 'spearThrow', 'hammerThrow']);
 const KICK_REACH = 1.5;
 
 export function newTactics() {

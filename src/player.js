@@ -5,10 +5,10 @@ import { bloodBurst } from './enemy.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { createSword, createBow, createArrowMesh, setSwordGlint, SOCKETS, createSpear, SPEAR_TIP, createHammer, HAMMER_HEAD, HAMMER_FACE, setWeaponXray } from './weapons.js';
 import { HAMMER_GUARD, SWING, DIVE, DIVE_HOLD, DIVE_HIT, DIVE_RADIUS, HURL, HURL_RELEASE, PICKUP, PICKUP_GRAB, hammerRecover, LooseHammer } from './hammer.js';
-import { SPEAR_GUARD, POKE, THROW, THROW_RELEASE, spearRecover, LooseSpear, spearQuat } from './spear.js';
-import { worldPos, worldQuat, rotateBoneWorld, twoBoneIK, armLength, curlFingers, segmentDistance, gripHandle, fistCenter, LEG_HINGE } from './ik.js';
+import { SPEAR_GUARD, POKE, SPEAR_DIVE, SPEAR_DIVE_HOLD, SPEAR_DIVE_HIT, THROW, THROW_RELEASE, spearRecover, LooseSpear, spearQuat } from './spear.js';
+import { worldPos, worldQuat, rotateBoneWorld, twoBoneIK, armLength, curlFingers, segmentDistance, gripHandle, fistCenter, LEG_HINGE, legIK, limitTurn, spreadTwist } from './ik.js';
 import { createBandage } from './bandage.js';
-import { GUARD, SLASHES, STAB, STAB_CHAMBER, BLOCK, samplePose, keysFrom, clonePose, lerpPose } from './moves.js';
+import { GUARD, SLASHES, AIR_CUT, STAB, STAB_CHAMBER, BLOCK, samplePose, keysFrom, clonePose, lerpPose } from './moves.js';
 import { PlayerBody, PLAYER_HIT } from './player-body.js';
 import { Ragdoll } from './ragdoll.js';
 import { CorpseFade } from './gibs.js';
@@ -24,7 +24,7 @@ const SPRINT_SPEED = 6.6;
 const AIM_WALK_SPEED = 1.7;
 const GUARD_WALK_SPEED = 1.5;
 const LOCK_WALK_SPEED = 2.5;    // locked on (Q): circling the target, facing it (Shift breaks into a free run)
-const LOCK_FACE_STATES = new Set(['slash', 'stab', 'stabCharge', 'block', 'spearPoke', 'spearThrow', 'hammerSwing', 'hammerThrow', 'hammerDive']);   // while charging a stab / blocking
+const LOCK_FACE_STATES = new Set(['slash', 'stab', 'stabCharge', 'block', 'spearPoke', 'spearThrow', 'hammerSwing', 'hammerThrow', 'hammerDive', 'spearDive']);   // while charging a stab / blocking
 const WALK_ANIM_SPEED = 1.35;   // speed the Walk clip looks right at, timeScale 1
 const RUN_ANIM_SPEED = 4.6;     // speed the Run clip looks right at, timeScale 1
 
@@ -51,7 +51,7 @@ const WEAPON_BUFFER = 0.8;      // a weapon key pressed while you're busy is rem
 const SWAP_FADE = 0.14;         // idle / carry crossfade on a weapon change (was the default 0.25)
 
 // Spear
-const SPEAR_STATES = new Set(['spearPoke', 'spearThrow', 'spearStuck', 'spearPull']);
+const SPEAR_STATES = new Set(['spearPoke', 'spearThrow', 'spearStuck', 'spearPull', 'spearDive']);
 const SPEAR_THROW_SPEED = 44;
 const HAMMER_STATES = new Set(['hammerSwing', 'hammerThrow', 'hammerPick', 'hammerDive']);
 const HAMMER_THROW_SPEED = 21;
@@ -119,6 +119,8 @@ const STAGGER_TIME = 0.5;
 const JUMP_SPEED = 4.9;
 const GRAVITY = 15;
 const AIR_ACCEL = 2.2;
+const AIR_COOLDOWN = 1.0;   // after an air attack (sword cut, spear dive, hammer slam) before the next one
+const LAND_DIP = 0.3;       // s: knees giving on landing
 const rand = (a, b) => a + Math.random() * (b - a);
 // riposte glint: a sharp flash, then a soft shimmer while the window lasts
 const glint = (t) => (t <= 0 ? 0 : 1.4 * Math.exp(-t * 9) + 0.18 + 0.1 * Math.sin(t * 28));
@@ -263,6 +265,9 @@ export class Player {
     for (const n of ['Torso', 'Head', 'UpperArmL', 'LowerArmL', 'WristL', 'UpperArmR', 'LowerArmR', 'WristR']) {
       model.getObjectByName(n).traverse((o) => { if (!this.procBones.some((e) => e.bone === o)) this.procBones.push({ bone: o, rest: o.quaternion.clone() }); });
     }
+    // the feet hang off the Root on this rig and the leg IK moves them; idle clips don't key them, so they're put
+    // back to what the mixer last gave them before it runs (else an IK'd foot would stay where it was left)
+    this.feetSaved = ['FootL', 'FootR'].map((n) => model.getObjectByName(n)).filter(Boolean).map((b) => [b, b.position.clone(), b.quaternion.clone()]);
     this.mixer = new THREE.AnimationMixer(model);
     this.upper = new Layer(this.mixer, upperClips, model);
     this.lower = new Layer(this.mixer, lowerClips, model);
@@ -901,6 +906,7 @@ export class Player {
 
   // ---------- main update ----------
   update(dt, input, cam, world, ctx) {
+    this.lastDt = dt;
     if (!this.mixer) return;
     if (ctx?.enemies) this.enemies = ctx.enemies;
     this.groundAt = world.heightAt;
@@ -908,6 +914,8 @@ export class Player {
     this.bowCooldown = Math.max(0, this.bowCooldown - dt);
     this.releaseTime = Math.max(0, this.releaseTime - dt);
     this.blockCooldown = Math.max(0, this.blockCooldown - dt);
+    // the air-attack cooldown only runs once that attack is over and you're back on your feet
+    if (!this.airborne && this.state !== 'hammerDive' && this.state !== 'spearDive' && !this.melee?.air) this.airCD = Math.max(0, (this.airCD ?? 0) - dt);
     this.riposteT = Math.max(0, this.riposteT - dt);
     if (this.state !== 'slash') this.riposting = false;
     this.glintT = (this.riposteT > 0 || this.riposting) ? (this.glintT ?? 0) + dt : 0;
@@ -964,20 +972,25 @@ export class Player {
         if (input.wasPressed('KeyC') && !this.airborne) { this.startRoll(move, input); break; }
         if (input.wasPressed('Space') && !this.airborne && !this.aiming) {
           this.vy = JUMP_SPEED; this.airborne = true;
+          this.legLead = -(this.legLead ?? 1);
           this.emit('jump');
         }
         if (input.wasPressed('KeyF') && this.pickupTarget && !this.airborne) { this.pickUp(this.pickupTarget); break; }
-        if (this.weapon === 'hammer') {
+        // in the air, LMB is the weapon's air attack (once per AIR_COOLDOWN; nothing while it's cooling)
+        const airAtk = this.airborne && input.lmbPressed && this.weapon !== 'bow';
+        if (airAtk && this.airCD > 0) { /* still recovering from the last one */ }
+        else if (this.weapon === 'hammer') {
           if (this.hammerOut) {
             if (input.lmbPressed && this.hammerRetrievable) { this.startHammerPick(); break; }
           } else {
             if (input.lmbPressed && !this.airborne) { this.startHammerSwing(move); break; }
-            if (input.lmbPressed && this.airborne) { this.startHammerDive(); break; } // jump slam
+            if (airAtk) { this.startHammerDive(); break; } // jump slam
           }
         } else if (this.weapon === 'spear') {
           if (this.spearOut) {
             if (input.lmbPressed && this.spearRetrievable) { this.startSpearPull(); break; }
           } else {
+            if (airAtk) { this.startSpearDive(move); break; } // the plunging dive
             if (input.lmbPressed) { this.startPoke(move); break; }
           }
         } else if (sword && this.swordAway) {
@@ -985,6 +998,7 @@ export class Player {
           if (input.lmbPressed && this.floorSword) { this.takeFloorSword(this.floorSword); break; }
         } else {
           if (sword && input.rmbPressed && this.blockCooldown <= 0) { this.startBlock(); break; }
+          if (sword && airAtk) { this.startAirCut(move); break; } // the leaping overhead
           if (sword && input.lmbPressed) { this.startSlash(move); break; }
         }
         if (this.weapon === 'bow') this.updateBow(dt, input, ctx);
@@ -1030,7 +1044,7 @@ export class Player {
         const m = this.melee, u = this.stateTime / m.duration;
         if (u < 0.3 && hasMove) this.targetFacing = Math.atan2(move.x, move.z);
         // holding the button during the wind-up turns the slash into a stab
-        if (m.fresh && input.lmb && this.lmbHeld >= STAB_HOLD_TIME && u < 0.4) { this.startStabCharge(); break; }
+        if (m.fresh && !m.air && input.lmb && this.lmbHeld >= STAB_HOLD_TIME && u < 0.4) { this.startStabCharge(); break; }
         if (!input.lmb) m.fresh = false;
         const [l0, l1, lv] = m.lunge;
         if (u > l0 && u < l1) desired.addScaledVector(this.forwardVec(), lv * Math.sin(((u - l0) / (l1 - l0)) * Math.PI));
@@ -1126,9 +1140,26 @@ export class Player {
       }
       case 'pullOut': {
         accel = 14;
+        if (this.lodged && !this.pull.free) { // (a body on the ground can get up as you take hold: re-decided as it goes)
+          const g = this.swordGripWorld(), h = g.y - (this.groundAt?.(g.x, g.z) ?? this.position.y);
+          this.pull.low = this.pull.low ? h < 0.9 : h < 0.75;
+          this.pull.near = Math.hypot(g.x - this.position.x, g.z - this.position.z) < 0.9;
+        }
+        if (this.pull.reach != null) {
+          // stepping in and getting both hands on the hilt before the pull starts (it used to start at once, from
+          // up to 1.6 m off: the sword came out with the hand still reaching for it, out of thin air)
+          this.pull.reach += dt;
+          this.stateTime = 0;
+          if (this.lodged) {
+            this.followGrip(desired, this.pull.low ? -0.1 : 0.05, 4);
+            if (this.lodgedGone()) { this.dropLooseSword(); this.setState('move'); break; }
+          }
+          if ((this.pull.reach > 0.15 && (this.gripGap ?? 1) < 0.01 && (!this.pull.low || this.kneelW > 0.8)) || this.pull.reach > (this.pull.low ? 1.4 : 0.75)) this.pull.reach = null;
+          break;
+        }
         const P = this.pull.t, u = this.stateTime / P.dur;
         if (this.lodged) {
-          this.followGrip(desired, 0.15);
+          this.followGrip(desired, this.pull.low ? -0.1 : 0.05);
           if (this.lodgedGone()) { this.dropLooseSword(); this.setState('move'); break; }
           if (u >= P.rel) this.finishPull();
         }
@@ -1169,6 +1200,34 @@ export class Player {
           if (input.wasPressed('KeyC')) this.queued = 'roll';
         }
         if (u >= 0.82 && this.queued) { this.consumeQueued(move); break; }
+        if (u >= 1) { this.melee = null; this.setState('move'); }
+        break;
+      }
+      case 'spearDive': {
+        const m = this.melee;
+        const hold = SPEAR_DIVE_HOLD * m.duration;
+        if (this.airborne) {
+          // point down, driving yourself down at where you're looking on it
+          this.stateTime = Math.min(this.stateTime, hold);
+          if (this.stateTime >= hold * 0.6) this.vy = Math.min(this.vy, -7.5);
+          desired.copy(m.drive);
+          accel = 8;
+          break;
+        }
+        if (!m.landed) { // down: on into the dirt (whoever is lying there gets it through them)
+          m.landed = true;
+          this.stateTime = Math.max(this.stateTime, hold);
+          m.power = 1.3;
+          this.emit('stabThrust', { power: 1 });
+        }
+        const u = this.stateTime / m.duration;
+        if (u >= SPEAR_DIVE_HIT && !m.dug) {
+          m.dug = true;
+          const tip = this.spear.position.clone().addScaledVector(new THREE.Vector3(0, 1, 0).applyQuaternion(this.spear.quaternion), SPEAR_TIP);
+          this.emit('spearGround', { point: tip.setY(world.heightAt(tip.x, tip.z)) });
+        }
+        accel = 16;
+        if (u > 0.7 && input.wasPressed('KeyC')) { this.melee = null; this.startRoll(move, input); break; }
         if (u >= 1) { this.melee = null; this.setState('move'); }
         break;
       }
@@ -1364,7 +1423,9 @@ export class Player {
       this.worldColliders = world.colliders;
       this.position.addScaledVector(this.vel, dt);
       const colliders = (this.skewer?.drive || this.skewer?.pinned || this.topple || ragged) ? [] : (ctx.colliders ?? world.colliders); // nailed to a wall: you're in it
+      const kneelBy = this.state === 'pullOut' ? this.lodged?.enemy : null; // pulling your sword out of them: right up beside them
       for (const c of colliders) {
+        if (kneelBy && c.owner === kneelBy) continue;
         const dx = this.position.x - c.x, dz = this.position.z - c.z;
         const min = c.r + PLAYER_RADIUS;
         const d2 = dx * dx + dz * dz;
@@ -1380,6 +1441,7 @@ export class Player {
         this.position.y += this.vy * dt;
         if (this.position.y <= ground && this.vy < 0) {
           this.emit('land', { speed: -this.vy });
+          this.landT = LAND_DIP; this.landAmt = THREE.MathUtils.clamp(-this.vy / 8, 0.35, 1);
           this.position.y = ground; this.vy = 0; this.airborne = false;
         }
       } else this.position.y += (ground - this.position.y) * Math.min(1, dt * 20);
@@ -1388,12 +1450,18 @@ export class Player {
     this.updateAnimation();
     this.updateFootsteps();
     for (const { bone, rest } of this.procBones) bone.quaternion.copy(rest);
+    const ragOn = !!this.rag?.active;
+    if (!ragOn) for (const [bone, p, q] of this.feetSaved) { bone.position.copy(p); bone.quaternion.copy(q); }
     this.mixer.update(dt);
+    if (!ragOn) for (const [bone, p, q] of this.feetSaved) { p.copy(bone.position); q.copy(bone.quaternion); }
     this.root.updateMatrixWorld(true);
+    // the body first (down on a knee, the landing dip), then the arms onto it: hands placed on something in the world
+    // stay on it (the kneel used to lower the body after them and drag them off)
+    this.applyKneelPose(dt);
+    this.applyJumpPose(dt);
     this.applyAimPose(dt, ctx);
     this.applyMeleePose(dt);
     this.applyClutchPose(dt);
-    this.applyKneelPose(dt);
     this.rag?.update(dt);
     this.updateAttachments(ctx);
     this.updateGroundSwords(dt);
@@ -1910,7 +1978,11 @@ export class Player {
     const b = this.ik;
     const right = this.rightVec();
     const chest = worldPos(b.chest);
-    const aimDir = ctx.aimPoint.clone().sub(chest).normalize();
+    // fading out: the aim stays where it was relative to the body (turning round to run after a shot used to swing
+    // the fading pose round to a target now behind you: the bow went through the body)
+    let aimDir;
+    if (want) { aimDir = ctx.aimPoint.clone().sub(chest).normalize(); this.aimLocal = aimDir.clone().applyAxisAngle(UP, -this.facing); }
+    else aimDir = (this.aimLocal ?? this.forwardVec()).clone().applyAxisAngle(UP, this.facing);
     const pitch = Math.asin(THREE.MathUtils.clamp(aimDir.y, -1, 1));
 
     const twist = -1.05;
@@ -1921,7 +1993,9 @@ export class Player {
 
     const head = worldPos(b.head);
     const anchor = head.clone().addScaledVector(UP, 0.02).addScaledVector(aimDir, 0.07).addScaledVector(right, 0.02);
-    const drawEase = this.releaseTime > 0 ? 1.08 : 1 - Math.pow(1 - this.draw, 2);
+    // (fading out after a shot or a let-down: the draw hand stays where it was while the pose fades, instead of
+    // snapping from the face back out to the bow the frame the follow-through ends)
+    const drawEase = this.aiming ? (this.lastDrawEase = 1 - Math.pow(1 - this.draw, 2)) : this.releaseTime > 0 ? (this.lastDrawEase = 1.08) : (this.lastDrawEase ?? 0);
     const shoulderL = worldPos(b.upperL);
     const armLen = armLength(b.upperL, b.lowerL, b.wristL);
     const rel = anchor.clone().sub(shoulderL);
@@ -1931,8 +2005,14 @@ export class Player {
     const drawHand = bowHand.clone().addScaledVector(aimDir, -(0.1 + (drawLen - 0.1) * drawEase));
     drawHand.addScaledVector(right, 0.03 * drawEase);
 
-    const poleL = right.clone().negate().addScaledVector(UP, -0.6);
-    const poleR = aimDir.clone().negate().addScaledVector(right, 0.4).addScaledVector(UP, 0.15);
+    // Elbows: the bow arm's points out left and down, the draw arm's out right, a little back and up. Sideways is
+    // taken square to the aim, not the body: the body can lag the aim by a lot (it turns to face it as the draw
+    // starts) and the body's right then ran along the arm. (The draw pole also used to point straight back down the
+    // arrow: nearly parallel to the arm, so its sideways part crossed zero and the elbow flipped: the arm spun.)
+    const side = new THREE.Vector3().crossVectors(aimDir, UP);
+    if (side.lengthSq() < 1e-4) side.copy(right); else side.normalize();
+    const poleL = side.clone().negate().addScaledVector(UP, -0.6);
+    const poleR = side.clone().addScaledVector(UP, 0.3).addScaledVector(aimDir, -0.35);
     twoBoneIK(b.upperL, b.lowerL, b.wristL, bowHand, poleL, w);
     twoBoneIK(b.upperR, b.lowerR, b.wristR, drawHand, poleR, w);
     curlFingers(b.wristL, 1.3 * w);
@@ -1960,6 +2040,7 @@ export class Player {
     const inHand = swordActive && !this.impaledBy; // hands busy with the blade in you: yours goes over your back
     this.placeAt(this.sword, inHand ? SOCKETS.swordHand : SOCKETS.swordBack);
     this.placeAt(this.bow.group, bowActive ? SOCKETS.bowHand : SOCKETS.bowBack);
+    if (bowActive) this.settleBow(); else this.bowRel = null;
     this.placeSpear();
     this.placeHammer();
     // only the weapon in hand is shown (nothing slung on the back); one that's out in the world stays visible
@@ -2026,19 +2107,33 @@ export class Player {
 
     this.seatHands();
 
-    if (bowActive && this.aimW > 0.001 && this.aimFrame) {
-      const { aimDir, w } = this.aimFrame;
-      const z = aimDir.clone().negate();
-      const y = UP.clone().addScaledVector(z, -UP.dot(z)).normalize().applyAxisAngle(z, -0.12);
-      const x = new THREE.Vector3().crossVectors(y, z);
-      const q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
-      // the bow hand's fist closes round the grip (limbs up and down through it)
-      const grip = gripHandle(this.ik.wristL, y, w) ?? fistCenter(this.ik.wristL);
-      const pos = grip.sub(this.bow.gripLocal.clone().applyQuaternion(q));
-      this.bow.group.position.lerp(pos, w);
-      this.bow.group.quaternion.slerp(q, w);
+    if (bowActive && this.aimW > 0.001) {
+      // the fist always closes fully round the grip (limbs up and down through it) and the bow sits in it. (The grip
+      // used to be blended in by the aim weight: a slerp of the whole hand that could go half a turn the wrong way
+      // mid-blend, and a jump from the carry grip to a loose wrist the frame aiming began.)
+      const bowUp = new THREE.Vector3(0, 1, 0).applyQuaternion(this.bow.group.quaternion);
+      const grip = gripHandle(this.ik.wristL, bowUp) ?? fistCenter(this.ik.wristL);
+      this.bow.group.position.copy(grip.sub(this.bow.gripLocal.clone().applyQuaternion(this.bow.group.quaternion)));
       this.bow.group.updateMatrixWorld(true);
     }
+    // The arms move between the clip and the IK as the draw blends in and out, and moving and turning as well that
+    // could still jump: with the bow in hand the arm bones may only turn so fast (a few frames' catch-up at worst,
+    // never a spin).
+    if (bowActive) {
+      const b = this.ik;
+      this.armStore ??= { L: [], R: [] };
+      const step = 22 * (this.lastDt ?? 0.016);
+      limitTurn([b.upperR, b.lowerR, b.wristR], this.root, step, this.armStore.R);
+      limitTurn([b.upperL, b.lowerL, b.wristL], this.root, step, this.armStore.L);
+      this.bow.group.position.copy(fistCenter(b.wristL).sub(this.bow.gripLocal.clone().applyQuaternion(this.bow.group.quaternion))); // the bow stays in the fist
+      this.bow.group.updateMatrixWorld(true);
+    } else this.armStore = null;
+
+    // a hand turned far round on its wrist: the forearm takes most of the turn (else the wrist knots, e.g. the left
+    // hand on the pommel through a forehand cut)
+    this.wristRest ??= new Map(this.procBones.map((e) => [e.bone, e.rest]));
+    spreadTwist(this.ik.lowerR, this.ik.wristR, this.wristRest.get(this.ik.wristR));
+    spreadTwist(this.ik.lowerL, this.ik.wristL, this.wristRest.get(this.ik.wristL));
 
     if (bowActive && this.aiming) {
       const hand = worldPos(this.ik.wristR);
@@ -2055,6 +2150,25 @@ export class Player {
       this.bow.setNock(null);
       this.nockedArrow.visible = false;
     }
+  }
+
+  // The bow's orientation in hand: as carried (its socket on the hand), turning to upright in front of you as the draw
+  // blends in; and it may only turn so fast relative to the body (the blend between two far-apart orientations
+  // could otherwise take the long way round in one frame).
+  settleBow() {
+    const g = this.bow.group;
+    if (this.aimW > 0.001 && this.aimFrame) {
+      const z = this.aimFrame.aimDir.clone().negate();
+      const y = UP.clone().addScaledVector(z, -UP.dot(z)).normalize().applyAxisAngle(z, -0.12);
+      const x = new THREE.Vector3().crossVectors(y, z);
+      g.quaternion.slerp(new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z)), this.aimW);
+    }
+    const rq = this.root.quaternion, rel = rq.clone().invert().multiply(g.quaternion);
+    const prev = this.bowRel, step = 22 * (this.lastDt ?? 0.016);
+    if (prev) { const a = prev.angleTo(rel); if (a > step) rel.copy(prev.clone().slerp(rel, step / a)); }
+    this.bowRel = rel.clone();
+    g.quaternion.copy(rq).multiply(rel);
+    g.updateMatrixWorld(true);
   }
 
   // Blade-vs-target tests during a move's active window, using the real sword position.
@@ -2318,11 +2432,11 @@ export class Player {
     const b = this.ik, hs = this.heldSword;
     const right = this.rightVec(), fwd = this.forwardVec();
     const twist = 0.3 * w;
-    let lean = 0.2;
+    let lean = this.pull?.low && !this.pull.free ? 1.15 : 0.2; // bent right over a body on the ground
     if (this.state === 'pullOut' && this.pull) {
       // throw your weight back into the pull
       const P = this.pull.t, u = this.stateTime / P.dur;
-      lean = 0.2 - (this.pull.wall ? 0.55 : 0.3) * smooth(u, 0, P.brace) * (1 - smooth(u, P.rel, P.end) * 0.6);
+      lean -= (this.pull.wall ? 0.55 : 0.3) * smooth(u, 0, P.brace) * (1 - smooth(u, P.rel, P.end) * 0.6);
     }
     rotateBoneWorld(b.torso, new THREE.Quaternion().setFromAxisAngle(right, -lean * 0.6 * w).multiply(new THREE.Quaternion().setFromAxisAngle(UP, twist)));
     rotateBoneWorld(b.head, new THREE.Quaternion().setFromAxisAngle(UP, -twist * 0.6));
@@ -2330,6 +2444,7 @@ export class Player {
     const poleL = right.clone().multiplyScalar(-0.7).addScaledVector(UP, -0.8).addScaledVector(fwd, -0.2);
     twoBoneIK(b.upperR, b.lowerR, b.wristR, hs.grip, poleR, w);
     twoBoneIK(b.upperL, b.lowerL, b.wristL, hs.grip.clone().addScaledVector(hs.blade, -0.13), poleL, w);
+    this.gripGap = Math.max(0, worldPos(b.upperR).distanceTo(hs.grip) - armLength(b.upperR, b.lowerR, b.wristR) * 0.97); // how far short of the hilt the right hand is
     curlFingers(b.wristR, 1.3 * w);
     curlFingers(b.wristL, 1.2 * w);
     this.meleeFrame = { blade: hs.blade, w, grip: hs.grip, quat: hs.quat, exact: true };
@@ -2337,17 +2452,19 @@ export class Player {
   }
 
   // stay at arm's length from the grip, facing it
-  followGrip(desired, slack = 0) {
+  followGrip(desired, slack = 0, speed = 2.5) {
     const g = this.swordGripWorld();
     const to = new THREE.Vector3(g.x - this.position.x, 0, g.z - this.position.z);
     const d = to.length();
     const want = 0.46 + slack;
-    if (d > 1e-4) desired.copy(to.multiplyScalar(1 / d)).multiplyScalar(THREE.MathUtils.clamp((d - want) * 6, -2.5, 2.5));
+    if (d > 1e-4) desired.copy(to.multiplyScalar(1 / d)).multiplyScalar(THREE.MathUtils.clamp((d - want) * 6, -speed, speed));
   }
 
   startPullOut() {
     const wall = !!this.lodged?.wall;
-    this.pull = { free: false, wall, t: wall ? PULL_WALL : PULL_BODY };
+    const g = this.swordGripWorld();
+    const low = g.y - (this.groundAt?.(g.x, g.z) ?? this.position.y) < 0.8; // down in someone lying on the ground: kneel to it
+    this.pull = { free: false, wall, low, reach: 0, t: wall ? PULL_WALL : PULL_BODY };
     this.setState('pullOut');
     this.emit('pullStart');
   }
@@ -2695,9 +2812,34 @@ export class Player {
     this.upper.play('Idle_Sword', { fade: 0.15 });
   }
 
+  // Jump + LMB with the sword: a leaping overhead cut (moves.js AIR_CUT).
+  startAirCut(dir) {
+    if (dir.lengthSq() > 0) this.targetFacing = Math.atan2(dir.x, dir.z);
+    const start = this.procW > 0.5 ? this.procPose : GUARD;
+    this.startMelee(AIR_CUT, keysFrom(start, AIR_CUT), 'slash', { hitType: 'slash', power: AIR_CUT.power, fresh: false, air: true });
+    this.airCD = AIR_COOLDOWN;
+    this.vy = Math.max(this.vy, 1.2); // a little more hang to get it up and over
+    this.upper.play('Idle_Sword', { fade: 0.15 });
+  }
+
+  // Jump + LMB with the spear: the plunging dive (spear.js SPEAR_DIVE).
+  startSpearDive(dir) {
+    if (this.spearOut) return;
+    if (dir.lengthSq() > 0) this.targetFacing = Math.atan2(dir.x, dir.z);
+    const start = this.procW > 0.5 ? this.procPose : SPEAR_GUARD;
+    const f = this.targetFacing ?? this.facing;
+    this.startMelee(SPEAR_DIVE, keysFrom(start, SPEAR_DIVE), 'spearDive', { hitType: 'poke', power: SPEAR_DIVE.power,
+      drive: new THREE.Vector3(Math.sin(f), 0, Math.cos(f)).multiplyScalar(4.5) });
+    this.airCD = AIR_COOLDOWN;
+    this.vy = Math.min(this.vy, 1.5);
+    this.upper.play('Idle_Sword', { fade: 0.15 });
+    this.emit('spearWindup');
+  }
+
   // Jump + LMB: the overhead plunge (hammer.js DIVE).
   startHammerDive() {
     if (this.hammerOut) return;
+    this.airCD = AIR_COOLDOWN;
     const start = this.procW > 0.5 ? this.procPose : HAMMER_GUARD;
     this.startMelee(DIVE, keysFrom(start, DIVE), 'hammerDive', { hitType: 'blunt', power: DIVE.power });
     this.prevHead = null;
@@ -2767,7 +2909,7 @@ export class Player {
   // Close the hands round whatever is held: the right fist wraps the grip (the weapon sits in the fist, not on
   // the wrist) and the left goes onto the shaft / pommel where the pose puts it.
   seatHands() {
-    if (this.state === 'bandage' || this.kneelW > 0.3) { this.layWeaponDown(); return; }
+    if (this.state === 'bandage' || (this.kneelW > 0.3 && this.state !== 'pullOut')) { this.layWeaponDown(); return; } // (kneeling to pull your sword out of someone on the ground: it's in your hands)
     const b = this.ik, hg = this.handGrip;
     let obj = null;
     if (this.weapon === 'sword' && !this.impaledBy && (!this.swordAway || this.heldSword)) obj = this.sword;
@@ -3034,7 +3176,8 @@ export class Player {
   // Also: run through and held on an enemy's blade, you go down on your knees (unless they're driving you onto a wall).
   applyKneelPose(dt) {
     const sk = this.state === 'skewered' && !this.skewer?.pinned && !this.skewer?.drive;
-    const want = (this.state === 'bandage' && this.bandage?.phase !== 'rise') || sk ? 1 : 0;
+    const lowPull = this.state === 'pullOut' && this.pull?.low && !this.pull.free && this.pull.near; // your sword in someone lying down: down on a knee beside them
+    const want = (this.state === 'bandage' && this.bandage?.phase !== 'rise') || sk || lowPull ? 1 : 0;
     this.kneelW = (this.kneelW ?? 0) + (want - (this.kneelW ?? 0)) * (1 - Math.exp(-dt * (want ? 6 : 5)));
     const k = this.kneelW;
     if (this.modelBase) this.model.position.y = this.modelBase.pos.y - (KNEEL_DROP * smooth(k, 0, 1) + (this.corpse?.depth ?? 0)) / (this.root.scale.y || 1); // (+ a body sinking away)
@@ -3046,7 +3189,7 @@ export class Player {
     const legs = (side, foot, pole) => {
       const up = bone('UpperLeg' + side), lo = bone('LowerLeg' + side), ft = bone('Foot' + side);
       if (!up || !lo || !ft) return;
-      twoBoneIK(up, lo, ft, foot, pole, k, LEG_HINGE[side]);
+      legIK(up, lo, ft, foot, pole, k, LEG_HINGE[side]);
     };
     const hipR = worldPos(bone('UpperLegR')), hipL = worldPos(bone('UpperLegL'));
     legs('R', hipR.clone().addScaledVector(fwd, -0.5).addScaledVector(right, 0.04).setY(g + 0.1), fwd.clone().addScaledVector(UP, -0.4)); // knee down on the dirt
@@ -3054,6 +3197,47 @@ export class Player {
     // lean in over the work (or doubled over the steel in you)
     const b = this.ik;
     rotateBoneWorld(b.torso, new THREE.Quaternion().setFromAxisAngle(right, (sk ? -0.2 : -0.28) * k));
+  }
+
+  // No jump clip on the model: the legs are posed in the air by IK (tucked on the way up, one knee high and the
+  // other trailing, reaching down for the ground on the way down), blended in and out so it runs seamlessly from
+  // and back into the run / walk; on landing the knees give (a dip that springs back up).
+  applyJumpPose(dt) {
+    const air = this.airborne && !this.rag?.active && this.state !== 'dead';
+    this.jumpW = (this.jumpW ?? 0) + ((air ? 1 : 0) - (this.jumpW ?? 0)) * (1 - Math.exp(-dt * (air ? 14 : 18)));
+    this.landT = Math.max(0, (this.landT ?? 0) - dt);
+    const dip = this.landT > 0 && !air ? 0.13 * (this.landAmt ?? 0.5) * Math.sin(Math.PI * (1 - this.landT / LAND_DIP)) : 0;
+    const k = this.jumpW;
+    if (k < 0.002 && dip <= 0) return;
+    const m = this.model, bone = (n) => m.getObjectByName(n);
+    this.model.updateMatrixWorld(true);
+    const fwd = this.forwardVec(), right = this.rightVec();
+    const L = { up: bone('UpperLegL'), lo: bone('LowerLegL'), ft: bone('FootL') }, R = { up: bone('UpperLegR'), lo: bone('LowerLegR'), ft: bone('FootR') };
+    if (!L.up || !R.up) return;
+    this.legLen ??= worldPos(R.up).distanceTo(worldPos(R.lo)) + worldPos(R.lo).distanceTo(worldPos(R.ft));
+    const len = this.legLen;
+    if (dip > 0) { // keep the feet where the clip put them and lower the body onto bent knees
+      const fL = worldPos(L.ft), fR = worldPos(R.ft);
+      this.model.position.y -= dip / (this.root.scale.y || 1);
+      this.model.updateMatrixWorld(true);
+      legIK(L.up, L.lo, L.ft, fL, fwd.clone().addScaledVector(UP, 0.3), 1, LEG_HINGE.L);
+      legIK(R.up, R.lo, R.ft, fR, fwd.clone().addScaledVector(UP, 0.3), 1, LEG_HINGE.R);
+      rotateBoneWorld(this.ik.torso, new THREE.Quaternion().setFromAxisAngle(right, -0.9 * dip));
+      return;
+    }
+    // rising: tucked; falling: reaching down
+    const s = smooth(THREE.MathUtils.clamp((this.vy + 2.5) / 6, 0, 1), 0, 1);
+    const down = UP.clone().negate();
+    const lead = (this.legLead ??= 1); // which knee comes up (alternates jump to jump)
+    const foot = (hip, isLead) => {
+      const tuck = isLead ? hip.clone().addScaledVector(fwd, 0.16 * len).addScaledVector(down, 0.55 * len)
+        : hip.clone().addScaledVector(fwd, -0.32 * len).addScaledVector(down, 0.68 * len);
+      const reach = hip.clone().addScaledVector(fwd, isLead ? 0.1 * len : -0.06 * len).addScaledVector(down, 0.9 * len);
+      return reach.lerp(tuck, s);
+    };
+    const pole = fwd.clone().addScaledVector(UP, 0.2);
+    legIK(R.up, R.lo, R.ft, foot(worldPos(R.up), lead > 0), pole, k, LEG_HINGE.R);
+    legIK(L.up, L.lo, L.ft, foot(worldPos(L.up), lead < 0), pole, k, LEG_HINGE.L);
   }
 
   // Your weapon set down beside you while your hands are busy.

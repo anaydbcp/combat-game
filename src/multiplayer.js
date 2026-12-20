@@ -45,7 +45,7 @@ const F = { dead: 1, blocking: 2, inv: 4, down: 8, ghost: 16, aiming: 32, kneel:
 const EF = { alive: 1, gibbed: 2, blocking: 4, down: 8, kneel: 16 };
 const FACTION_CODE = { red: 0, blue: 1 };
 const FACTION_NAME = ['red', 'blue'];
-const ATTACK_KINDS = { slash: 'slash', stab: 'stab', spearPoke: 'poke', hammerSwing: 'hswing', hammerDive: 'slam' };
+const ATTACK_KINDS = { slash: 'slash', stab: 'stab', spearPoke: 'poke', hammerSwing: 'hswing', hammerDive: 'slam', spearDive: 'poke' };
 const PLAYER_SOUNDS = new Set(['swing', 'stabThrust', 'roll', 'bowRelease', 'hammerWhoosh', 'spearThrow', 'hammerThrow', 'jump', 'land']);
 
 const r4 = (x) => Math.round(x * 1e4) / 1e4;

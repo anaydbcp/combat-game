@@ -67,17 +67,97 @@ export function twoBoneIK(a, b, c, target, pole, weight, hinges = null) {
     wrist = pc.clone().lerp(wrist, w);
   }
   const up = elbow.clone().sub(pa).normalize(), lo = wrist.clone().sub(elbow).normalize();
+  // part-weighted roll: turn the animated hinge round the bone toward the IK's by w of the angle between them.
+  // - The animated hinge is carried along with the bone's swing onto its new line (not projected onto it: an arm
+  //   swung out sideways moves toward its own hinge axis and the projection went unstable).
+  // - The angle is kept continuous from one frame to the next (a forearm whose rolls differ by about half a turn
+  //   would otherwise take the short way round one way, then the other, and flick round).
+  // (It used to mix the two axes linearly: when they pointed apart the mix passed through zero and the limb snapped
+  // half a turn round in one frame, e.g. the arms spinning as the bow draw blended in.)
   const roll = (bone, axis, h) => {
     const ht = hinge.clone().addScaledVector(axis, -hinge.dot(axis));
-    if (w >= 1) return ht.normalize();
-    const hc = h.clone().applyQuaternion(worldQuat(bone, _cur)).multiplyScalar(Math.sign(h.x + h.z)); // current axis, unsigned
+    if (ht.lengthSq() < 1e-10) return null;
+    ht.normalize();
+    const ud = bone.userData;
+    if (w >= 1) { ud.ikRollT = 0; return ht; }
+    const q = worldQuat(bone, _cur);
+    const yAnim = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
+    const hc = h.clone().applyQuaternion(q).applyQuaternion(_q1.setFromUnitVectors(yAnim, axis)); // frameQuat's convention
     hc.addScaledVector(axis, -hc.dot(axis));
-    const v = hc.normalize().multiplyScalar(1 - w).addScaledVector(ht.normalize(), w);
-    return v.lengthSq() > 1e-6 ? v.normalize() : ht;
+    if (hc.lengthSq() < 1e-10) return ht;
+    hc.normalize();
+    let ang = Math.atan2(_s.crossVectors(hc, ht).dot(axis), hc.dot(ht));
+    const now = performance.now();
+    if (ud.ikRollT && now - ud.ikRollT < 120) { // continuous with last frame, but never wound past ±1.25 half-turns
+      let a2 = ang;
+      while (a2 - ud.ikRoll > Math.PI) a2 -= 2 * Math.PI;
+      while (a2 - ud.ikRoll < -Math.PI) a2 += 2 * Math.PI;
+      if (Math.abs(a2) <= Math.PI * 1.25) ang = a2;
+    }
+    ud.ikRoll = ang; ud.ikRollT = now;
+    return hc.applyAxisAngle(axis, ang * w);
   };
-  const ha = roll(a, up, hinges[0]), hb = roll(b, lo, hinges[1]); // both read off the animated limb before either is moved
+  const ha = roll(a, up, hinges[0]) ?? hinge, hb = roll(b, lo, hinges[1]) ?? hinge; // both read off the animated limb before either is moved
   setWorldQuat(a, frameQuat(up, hinges[0], ha, _tq), 1);
   setWorldQuat(b, frameQuat(lo, hinges[1], hb, _tq), 1);
+}
+
+// Two-bone IK for a leg on this rig, where the foot bones hang off the Root (an IK-style rig), not off the shin:
+// moving the thigh and shin alone would leave the foot behind and smear the mesh. The foot is carried along:
+// put at the shin's new end and turned with the shin, so it keeps its angle to it.
+export function legIK(up, lo, ft, target, pole, weight, hinges) {
+  if (weight < 0.001) return;
+  if (ft.parent === lo) { twoBoneIK(up, lo, ft, target, pole, weight, hinges); return; }
+  const shin0 = worldQuat(lo, new THREE.Quaternion());
+  const len = worldPos(lo).distanceTo(worldPos(ft));
+  const foot0 = worldQuat(ft, new THREE.Quaternion());
+  const tip = worldPos(ft).sub(worldPos(lo)).applyQuaternion(shin0.clone().invert()); // the foot in the shin's frame
+  twoBoneIK(up, lo, ft, target, pole, weight, hinges);
+  const shin1 = worldQuat(lo, new THREE.Quaternion());
+  const end = worldPos(lo).add(tip.applyQuaternion(shin1).setLength(len));
+  ft.parent.updateMatrixWorld(true);
+  ft.position.copy(ft.parent.worldToLocal(end));
+  const delta = shin1.clone().multiply(shin0.invert());
+  setWorldQuat(ft, delta.multiply(foot0), 1);
+}
+
+// A hand turned a long way round on its wrist (the IK and grips set it in world space, regardless of the forearm)
+// collapses the skin there into a twisted knot. A real arm does that turning in the forearm: so the twist about the
+// arm's line is shared, all but `keep` of it (and at most maxLower) going into a roll of the forearm about its own
+// length; the hand's world orientation is left exactly as it was (and the wrist joint doesn't move).
+// rest: the wrist's bind-pose local quaternion.
+const _tw = new THREE.Quaternion(), _hw = new THREE.Quaternion();
+export function spreadTwist(lower, wrist, rest, keep = 0.35, maxLower = 1.6) {
+  const dq = _tw.copy(rest).invert().multiply(wrist.quaternion);
+  let th = 2 * Math.atan2(dq.y, dq.w);
+  if (th > Math.PI) th -= 2 * Math.PI; else if (th < -Math.PI) th += 2 * Math.PI;
+  const a = THREE.MathUtils.clamp(th * (1 - keep), -maxLower, maxLower);
+  if (Math.abs(a) < 0.02) return 0;
+  worldQuat(wrist, _hw);
+  lower.quaternion.multiply(_tw.setFromAxisAngle(_yAxis, a));
+  lower.updateMatrixWorld(true);
+  setWorldQuat(wrist, _hw.clone(), 1);
+  return a;
+}
+const _yAxis = new THREE.Vector3(0, 1, 0);
+
+// Limit how fast a chain of bones (parent first) may turn, relative to `frame` (the body's root): each bone's world
+// orientation is moved from last frame's toward this frame's by at most maxStep radians. A safety net for blends
+// between an animation and IK, which can be discontinuous: the limb then catches up over a few frames instead of
+// spinning round in one. store: an array kept by the caller between frames (reset it to [] to start afresh).
+export function limitTurn(bones, frame, maxStep, store) {
+  const fq = worldQuat(frame, new THREE.Quaternion()), fqi = fq.clone().invert();
+  const targets = bones.map((b) => worldQuat(b, new THREE.Quaternion()).premultiply(fqi)); // root-relative
+  bones.forEach((b, i) => {
+    const t = targets[i], prev = store[i];
+    let q = t;
+    if (prev) {
+      const ang = prev.angleTo(t);
+      if (ang > maxStep) q = prev.clone().slerp(t, maxStep / ang);
+    }
+    store[i] = q.clone();
+    setWorldQuat(b, q.clone().premultiply(fq), 1);
+  });
 }
 
 // Turn a hand so its fist closes round a handle running along dir (the thumb toward +dir), keeping the hand as

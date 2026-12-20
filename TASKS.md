@@ -66,7 +66,7 @@ Order = most fun first (user's call: new weapons, bandaging, enemy behaviour fir
 - Scene blood is NEVER removed (only on page reload) — not even on player death. On death only the player's own
   body stains clear; ground/object blood and bodies stay.
 
-## [ ] 7. Air attacks + jumping
+## [x] 7. Air attacks + jumping (done 2026-12-19)
 - Every weapon except the bow has a mid-air attack, followed by a short (~1s) cooldown so it can't be spammed:
   sword = overhead swing, hammer = strong overhead smash, spear = something unique (e.g. a plunging dive-poke).
 - Better jump animation that blends seamlessly with walk/run.
@@ -75,7 +75,7 @@ Order = most fun first (user's call: new weapons, bandaging, enemy behaviour fir
 - When anyone dies or falls after being stabbed: somewhat ragdoll so bodies don't clip into the floor and falls
   look realistic. Walking into bodies must NOT push them around.
 
-## [ ] 9. Animation bug fixes
+## [x] 9. Animation bug fixes (done 2026-12-19)
 - Drawing the bow: the arm spins a bunch.
 - Player's hand looks weirdly morphed — make it look normal.
 - Plucking the sword out of someone: hand sometimes isn't on the hilt (grabs from thin air).
@@ -593,3 +593,61 @@ Order = most fun first (user's call: new weapons, bandaging, enemy behaviour fir
 - **Tested in the browser (sim):** kneel and lowered blade; rip/kick → down; C roll away (5.5 → 12.7 m from the enemy, comes up at about 5.7 m/s); all three off-the-blade choices; pickup from a corpse with the old sword left in a live enemy; that enemy pulling it out → dual-wield; an enemy pulling *your* sword out of itself → you lose it → you get it back off its body; a swordless enemy scavenging a corpse's sword and stealing yours off the ground; dual guard pose; a dual fight (double cuts and double thrust seen); tear → halved; scissor finisher → halved 4 times out of 4; enemy halved for a look. No console errors. `npm run build` passes.
 - **Not done / ideas:** enemies can't be halved by the player (no player dual-wield); the dual-stab tear only applies to the player; the halves don't collide with walls (they only fall a short way, so it's fine in practice).
 
+### Task 7 log — air attacks + jumping (2026-12-19)
+- **Air attacks** (LMB while airborne, player only; not the bow). After one, `airCD` = `AIR_COOLDOWN` 1.0 s, which only
+  counts down once you're back on the ground, so you can't chain them in one jump.
+  - **Sword:** `AIR_CUT` (moves.js), a leaping overhead cut: up behind the head, then hard down onto the head (power 1.15,
+    small lunge). It reuses `startMelee` with `{air: true}` (no stab-hold in the air).
+  - **Hammer:** the old jump slam (`startHammerDive`), now on the shared cooldown.
+  - **Spear:** `SPEAR_DIVE` (spear.js), a plunging dive. Overhand grip, both hands on the shaft (left above right),
+    held high while you rise, then driven down (falls at 7.5 m/s or more, carrying you forward). It hits anyone on the
+    way down (1.0) and anyone lying under you on landing (1.3). The point goes into the ground (`spearGround` event:
+    thud, shake, hitstop) and is wrenched out. C rolls out of it after 70%.
+- **Jump pose** (`applyJumpPose`): there's no jump clip, so the legs are IK'd over the clips with `legIK`. On the way
+  up they tuck (the lead knee forward, the other trailing; the lead swaps every jump). On the way down they reach for
+  the ground (by vy). `jumpW` fades in and out, so it blends with walk/run. Landing: a short dip (`LAND_DIP` 0.3 s,
+  scaled by fall speed) with the feet kept on their clip spots and a little torso bend.
+- **Rig quirk worth knowing:** FootL/FootR are children of Root, not of the shins, so moving a shin leaves the foot
+  behind. `legIK` (ik.js) carries the foot along. The idle clips don't key the feet, so the player and enemies now
+  restore the foot bones before the mixer and save them after (`feetSaved`). Kneeling (player + enemy) uses `legIK`.
+- Enemies get no air attacks (they don't jump). The strong-AI rule is unaffected.
+- Controls table updated (sword: leaping overhead; spear: plunging dive). multiplayer.js sends `spearDive` as a poke;
+  tactics.js counts it as an attack.
+- **Dev knob:** `game.timeScale` (main.js) scales dt for slow motion while looking at poses (1 = normal).
+- **Tested (sim, fight mode):** the jump tuck and reach, the landing dip, and the feet back at rest on idle. The air cut
+  hits a head from above (1.5 and 1.9 m). The spear dive hits a standing enemy on the way down and a lying one on
+  landing. The cooldown blocks a second air attack (cd 0.98) and lets one through after 1 s. The hammer slam still
+  works. Kneeling still looks right.
+
+### Task 9 log — animation bug fixes (2026-12-19)
+- **Bow arm spinning.** Several causes, all fixed:
+  - `twoBoneIK`'s partial-weight roll lerped through zero, and had a sign bug on the mirrored arm. It now carries the
+    animated hinge with the swing, rolls by a signed angle about the bone, and keeps that angle continuous per bone
+    (`userData.ikRoll`) unless it winds past 1.25π.
+  - The draw poles ran nearly along the arm; they're now built from aim × up.
+  - `drawEase` snapped at the end of the follow-through. It now holds its last value while fading.
+  - The fade-out aimed at a point that could swing behind the body. It's now kept relative to the body (`aimLocal`).
+  - The bow hand's grip was slerped by aimW. It's now gripped fully, and `settleBow` rate-limits the bow's
+    root-relative turn.
+  - New `limitTurn` (ik.js) caps each arm bone's root-relative turn per frame while the bow is out.
+  - Measured: every arm bone and the bow stay under ~0.37 rad a frame standing, aiming up, and moving in all four
+    directions.
+- **Morphed hand.** The left wrist was twisting up to π on the pommel (forehand slash), which collapses the skinned hand
+  into a blob. New `spreadTwist` (ik.js), run on both arms at the end of `updateAttachments`, moves wrist twist into a
+  forearm roll and keeps the hand's world orientation. Max wrist twist is now ~1.55 and the hands read normally.
+- **Pluck, hand not on the hilt.** The pull used to start straight away from up to RETRIEVE_RANGE (1.6 m), so the hand
+  was up to 1.8 m from the hilt. Now `pullOut` has a **reach phase**: you step in (`followGrip`) until the arm can close
+  on the hilt (`gripGap` < 1 cm). For a low hilt you also wait to be on a knee; the phase gives up after 0.75 s
+  (1.4 s low). A low hilt (someone on the ground, hilt < 0.75 m; re-decided each frame, because a living enemy gets up
+  when grabbed) kneels you down beside them and bends you over (lean 1.15). Kneeling to pluck no longer lays your
+  weapon down (`layWeaponDown` skipped in pullOut). The body you're pulling from doesn't push you away (colliders now
+  carry `owner`; `Player` skips the `lodged.enemy`'s). Measured: standing, the hand is within 1 cm of the hilt at the
+  rip; on a corpse, the hand is within ~10 cm of the hilt for the whole pull (it was 1.6 m).
+- **Enemy's sword spinning in you.** The blade in you sits on your Abdomen bone. Ragdoll Abdomen/Torso/Neck are a slerp
+  of two body frames' rotation-since-the-fall. If you fall from the hunched kneel on a blade, those two turns can end up
+  nearly 180° apart, and three.js's short-path slerp snapped across, flipping the belly (and the blade) 2–3 rad in one
+  frame. ragdoll.js now keeps each frame's quaternion sign continuous (`rqPrev`) and blends with `slerpKeep` (no
+  short-path flip). The same code drives enemy ragdolls. Measured over 6 run-throughs (with and without the kick): the
+  blade in you never turns more than 0.5 rad in a frame.
+  The enemy's own (hidden) placeholder sword still flips when its pose fades, but it's invisible at that moment.
+- `npm run build` passes, no console errors.

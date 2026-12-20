@@ -660,6 +660,7 @@ player.onEvent = (name, d = {}) => {
       audio?.kickImpact?.(1); audio?.boneHit?.(1); audio?.bodyFall?.();
       hitstop = Math.max(hitstop, 0.26); shake = Math.max(shake, 1.5);
       break;
+    case 'spearGround': audio?.at?.(d.point)?.swordHit?.('wood', 0.6); audio?.bodyFall?.(); shake = Math.max(shake, 0.45); hitstop = Math.max(hitstop, 0.05); break;
     case 'groundTug': audio?.boneHit?.(0.25 + 0.1 * d.n); shake = Math.max(shake, 0.25 + 0.1 * d.n); break;
     case 'groundFree': audio?.swordSwing(0.7); audio?.fleshSlash?.(0.6); shake = Math.max(shake, 0.5); hitstop = Math.max(hitstop, 0.06); break;
     // the spear
@@ -784,7 +785,7 @@ function frame() {
     return;
   }
   // Hitstop: the world freezes for a few frames on solid hits; the camera keeps responding.
-  const dt = hitstop > 0 ? realDt * 0.05 : realDt;
+  const dt = (hitstop > 0 ? realDt * 0.05 : realDt) * (window.game?.timeScale ?? 1); // (timeScale: a dev knob, for looking at things in slow motion)
   hitstop = Math.max(0, hitstop - realDt);
   time += dt;
 

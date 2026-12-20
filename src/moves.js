@@ -52,6 +52,21 @@ export const SLASHES = [
   },
 ];
 
+// LMB in the air: a leaping overhead cut. Hauled up behind the head on the way up and brought down hard through
+// whatever is in front as you come down (a heavier hit than the ground overhead).
+export const AIR_CUT = {
+  name: 'airCut', duration: 0.66, active: [0.34, 0.64], lunge: [0.12, 0.5, 2.4], power: 1.15,
+  keys: [
+    k(0.0, ...Object.values(GUARD)),
+    k(0.24, [0.1, 1.86, -0.04], [0.02, 0.32, -0.95], -0.1, -0.32),   // up behind the head, arched back
+    k(0.34, [0.08, 1.82, 0.2], [0.0, 1, 0.12], -0.05, -0.18),
+    k(0.46, [0.04, 1.42, 0.5], [0, 0.0, 1], 0.05, 0.25),
+    k(0.58, [0.02, 0.98, 0.46], [0, -0.72, 0.7], 0.08, 0.48),        // all the way down
+    k(0.78, [0.04, 1.0, 0.4], [0.04, -0.66, 0.75], 0.08, 0.4),
+    k(1.0, ...Object.values(GUARD)),
+  ],
+};
+
 // Hold-to-stab: chamber while held, then a straight lunging thrust.
 export const STAB_CHAMBER = { hand: [0.22, 1.12, -0.05], blade: [-0.05, 0.08, 1], twist: -0.55, lean: -0.05, off: -0.13 };
 export const STAB = {

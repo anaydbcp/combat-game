@@ -31,6 +31,24 @@ export const POKE = {
   keys: [k(0, ...Object.values(SPEAR_GUARD)), ...jab(0.08, 1)],
 };
 
+// LMB in the air: the plunging dive. Both hands high, the point turned down and forward; you drive yourself down
+// at the crosshair on it. It skewers whatever it meets on the way down, then on landing it's driven into the
+// ground ahead (whoever is lying there gets it through them) and wrenched back out of the dirt.
+export const SPEAR_DIVE_HOLD = 0.22; // u: point down, held here while falling
+export const SPEAR_DIVE_HIT = 0.4;  // u: the point in the dirt
+export const SPEAR_DIVE = {
+  name: 'spearDive', duration: 1.0, active: [0.16, SPEAR_DIVE_HIT + 0.04], lunge: [0, 0, 0], power: 1.0,
+  keys: [
+    k(0, ...Object.values(SPEAR_GUARD)),
+    // overhand, the left hand above the right (off < 0: toward the butt), as you'd drive a stake
+    k(SPEAR_DIVE_HOLD, [0.12, 1.55, 0.12], [-0.02, -0.55, 0.84], -0.1, -0.12, -0.3),
+    k(SPEAR_DIVE_HIT, [0.04, 1.08, 0.34], [0, -0.8, 0.6], 0.05, 0.5, -0.3),
+    k(0.62, [0.04, 1.1, 0.33], [0, -0.8, 0.6], 0.05, 0.46, -0.3),     // leaning on it, in the ground
+    k(0.78, [0.16, 1.1, 0.2], [-0.05, -0.1, 1], -0.1, 0.15, 0.2),     // wrenched out
+    k(1, ...Object.values(SPEAR_GUARD)),
+  ],
+};
+
 // The charged attack: three pokes in quick succession (each its own hit window).
 export const TRIPLE = {
   name: 'triple', duration: 1.05, power: 0.8,
