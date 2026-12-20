@@ -105,6 +105,20 @@ export function twoBoneIK(a, b, c, target, pole, weight, hinges = null) {
 // Two-bone IK for a leg on this rig, where the foot bones hang off the Root (an IK-style rig), not off the shin:
 // moving the thigh and shin alone would leave the foot behind and smear the mesh. The foot is carried along:
 // put at the shin's new end and turned with the shin, so it keeps its angle to it.
+// The feet hang off the Root in this rig, not off the shins. In a blend between a clip that keys them (the runs) and
+// one that doesn't (the idles) the foot went partway back to its rest spot while the leg went where the clips said: a
+// foot up to 15 cm off the end of its leg (and legIK keeps whatever gap it's given). Call after the mixer, with the
+// root's matrices current: each foot goes onto the end of its shin (its turn is kept).
+const _sf = new THREE.Vector3();
+export function seatFeet(pairs) { // [[foot, shinEnd], ...]
+  for (const [ft, end] of pairs) {
+    end.updateWorldMatrix(true, false);
+    _sf.setFromMatrixPosition(end.matrixWorld);
+    ft.position.copy(ft.parent.worldToLocal(_sf));
+    ft.updateMatrixWorld(true);
+  }
+}
+
 export function legIK(up, lo, ft, target, pole, weight, hinges) {
   if (weight < 0.001) return;
   if (ft.parent === lo) { twoBoneIK(up, lo, ft, target, pole, weight, hinges); return; }

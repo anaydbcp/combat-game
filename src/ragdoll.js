@@ -20,6 +20,8 @@ const DAMP = 0.997;
 const FRICTION = 0.32;      // share of sliding speed lost per sub-step in contact
 const SLEEP_SPEED = 0.06;   // m/s
 const SLEEP_TIME = 0.6;
+const MAX_SPEED = 24;       // m/s: nothing on a body goes faster (a thrown hammer launches at ~10)
+const SOLVE_SLACK = 0.4;    // m/s a particle may gain while the constraints are solved (they only pass speed on)
 
 // [key, bone | [boneA, boneB, t], radius, mass, upper-body share of a push]
 const PARTS = [
@@ -115,6 +117,9 @@ export class Ragdoll {
     this.p = Array.from({ length: N }, () => new THREE.Vector3());
     this.o = Array.from({ length: N }, () => new THREE.Vector3());
     this.tg = Array.from({ length: N }, () => new THREE.Vector3());
+    this.tgPrev = Array.from({ length: N }, () => new THREE.Vector3());
+    this.tv = Array.from({ length: N }, () => new THREE.Vector3()); // how far the animated pose moves per sub-step
+    this.sp = new Float32Array(N);                                  // speed (per sub-step) before the solve
     this.gy = new Float32Array(N);
     this.w = PARTS.map(([, , , m]) => 1 / m);
     this.cons = [];
@@ -206,7 +211,9 @@ export class Ragdoll {
   // after driveHold s; follow: the fighter's position follows the body once it's limp.
   start({ vel = null, push = null, drive = 0, driveHold = 0, driveFade = 0.35, follow = true, alive = false } = {}) {
     if (!this.ok) return false;
-    this.model.updateMatrixWorld(true);
+    // (from the fighter's root down: the root may have moved since its matrix was last made — the body then started
+    // where it had stood a moment ago, metres off, and was yanked across to the drawn one)
+    this.host.root.updateMatrixWorld(true);
     const rest = this._restPositions();
     this._read(this.p);
     const p = this.p;
@@ -261,6 +268,7 @@ export class Ragdoll {
       if (headH < 0.8 * standH) drive = 0;
     }
     this.drive = drive; this.driveHold = driveHold; this.driveFade = Math.max(1e-3, driveFade);
+    this.tgOk = false;
     this.t = 0; this.acc = 0; this.stillT = 0; this.asleep = false; this.airT = 0;
     this.follow = follow; this.followOff = null;
     this.alive = alive;
@@ -279,6 +287,15 @@ export class Ragdoll {
   }
 
   wake() { this.asleep = false; this.stillT = 0; }
+
+  // Call before the clips run. Bones the clips don't key (Hips, Abdomen, Neck, the shoulders in most of them) are left
+  // alone by the mixer, so whatever the ragdoll wrote into them stayed there: a fighter got up still bent and twisted
+  // the way they had lain. While the ragdoll has the body, and once after it lets go, every bone starts from rest.
+  preMixer() {
+    if (!this.active && !this.dirty) return;
+    for (const [o, p, q] of this.rest) { o.position.copy(p); o.quaternion.copy(q); }
+    this.dirty = this.active;
+  }
 
   // Knock the body: every particle within radius of point gets vel (falling off with distance).
   impulse(point, vel, radius = 0.45) {
@@ -321,7 +338,20 @@ export class Ragdoll {
     }
     this.t += dt;
     const k = this._driveNow();
-    if (k > 0) this._read(this.tg);
+    if (k > 0) {
+      // the animated pose, and how fast it moves (the body takes on that motion, not the gap to it)
+      for (let i = 0; i < N; i++) this.tgPrev[i].copy(this.tg[i]);
+      this._read(this.tg);
+      const fresh = !this.tgOk || dt <= 1e-5;
+      for (let i = 0; i < N; i++) {
+        if (fresh) this.tv[i].set(0, 0, 0);
+        else this.tv[i].subVectors(this.tg[i], this.tgPrev[i]).multiplyScalar(H / dt);
+        // root moves (carried along above) aren't the clip's motion
+        if (!fresh) { this.tv[i].x -= dx * H / dt; this.tv[i].z -= dz * H / dt; }
+        if (this.tv[i].lengthSq() > (MAX_SPEED * H) ** 2) this.tv[i].setLength(MAX_SPEED * H);
+      }
+      this.tgOk = true;
+    } else this.tgOk = false;
     if (!this.asleep) {
       this.acc = Math.min(this.acc + dt, MAX_STEPS * H);
       while (this.acc >= H) { this.acc -= H; this._step(k); }
@@ -349,13 +379,22 @@ export class Ragdoll {
   _step(k) {
     const p = this.p, o = this.o, w = this.w, host = this.host;
     // integrate
+    // (Verlet: every position correction becomes velocity. Unchecked, the constraints fighting each other on a hard
+    // landing pumped bodies up to 30-90 m/s: corpses tumbling across the yard, launched fighters flying about.)
     let maxV2 = 0;
+    const kd = k > 0 ? 1 - Math.exp(-k * H) : 0;
     for (let i = 0; i < N; i++) {
       _a.subVectors(p[i], o[i]).multiplyScalar(DAMP);
+      if (kd > 0) _a.lerp(this.tv[i], kd); // take on the animation's motion...
+      if (_a.lengthSq() > (MAX_SPEED * H) ** 2) _a.setLength(MAX_SPEED * H);
       o[i].copy(p[i]);
       p[i].add(_a);
       p[i].y -= GRAVITY * H * H;
-      if (k > 0) p[i].lerp(this.tg[i], 1 - Math.exp(-k * H));
+      if (kd > 0) { // ...and close the gap to its pose without that becoming speed
+        _b.subVectors(this.tg[i], p[i]).multiplyScalar(kd);
+        p[i].add(_b); o[i].add(_b);
+      }
+      this.sp[i] = p[i].distanceTo(o[i]);
       const v2 = _a.lengthSq();
       if (v2 > maxV2) maxV2 = v2;
       this.gy[i] = host.groundAt(p[i].x, p[i].z);
@@ -374,6 +413,12 @@ export class Ragdoll {
       }
       this._limits();
       if (it === ITER - 1 || it % 2 === 1) this._collide(cols, it === ITER - 1);
+    }
+    // the solve passes speed between parts, it doesn't make any: no particle leaves it faster than it went in
+    for (let i = 0; i < N; i++) {
+      _a.subVectors(p[i], o[i]);
+      const s = _a.length(), cap = this.sp[i] + SOLVE_SLACK * H;
+      if (s > cap) o[i].copy(p[i]).addScaledVector(_a, -cap / s);
     }
     // sleep when nothing's moving
     if (k === 0 && maxV2 < (SLEEP_SPEED * H) ** 2) {

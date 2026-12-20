@@ -6,7 +6,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { createSword, createBow, createArrowMesh, setSwordGlint, SOCKETS, createSpear, SPEAR_TIP, createHammer, HAMMER_HEAD, HAMMER_FACE, setWeaponXray } from './weapons.js';
 import { HAMMER_GUARD, SWING, DIVE, DIVE_HOLD, DIVE_HIT, DIVE_RADIUS, HURL, HURL_RELEASE, PICKUP, PICKUP_GRAB, hammerRecover, LooseHammer } from './hammer.js';
 import { SPEAR_GUARD, POKE, SPEAR_DIVE, SPEAR_DIVE_HOLD, SPEAR_DIVE_HIT, THROW, THROW_RELEASE, spearRecover, LooseSpear, spearQuat } from './spear.js';
-import { worldPos, worldQuat, rotateBoneWorld, twoBoneIK, armLength, curlFingers, segmentDistance, gripHandle, fistCenter, LEG_HINGE, legIK, limitTurn, spreadTwist } from './ik.js';
+import { worldPos, worldQuat, rotateBoneWorld, twoBoneIK, armLength, curlFingers, segmentDistance, gripHandle, fistCenter, LEG_HINGE, legIK, limitTurn, spreadTwist, seatFeet } from './ik.js';
 import { createBandage } from './bandage.js';
 import { GUARD, SLASHES, AIR_CUT, STAB, STAB_CHAMBER, BLOCK, samplePose, keysFrom, clonePose, lerpPose } from './moves.js';
 import { PlayerBody, PLAYER_HIT } from './player-body.js';
@@ -268,6 +268,7 @@ export class Player {
     // the feet hang off the Root on this rig and the leg IK moves them; idle clips don't key them, so they're put
     // back to what the mixer last gave them before it runs (else an IK'd foot would stay where it was left)
     this.feetSaved = ['FootL', 'FootR'].map((n) => model.getObjectByName(n)).filter(Boolean).map((b) => [b, b.position.clone(), b.quaternion.clone()]);
+    this.feetSeat = ['L', 'R'].map((s) => [model.getObjectByName('Foot' + s), model.getObjectByName(`LowerLeg${s}_end`)]).filter(([f, e]) => f && e);
     this.mixer = new THREE.AnimationMixer(model);
     this.upper = new Layer(this.mixer, upperClips, model);
     this.lower = new Layer(this.mixer, lowerClips, model);
@@ -1449,12 +1450,14 @@ export class Player {
 
     this.updateAnimation();
     this.updateFootsteps();
+    this.rag?.preMixer();
     for (const { bone, rest } of this.procBones) bone.quaternion.copy(rest);
     const ragOn = !!this.rag?.active;
     if (!ragOn) for (const [bone, p, q] of this.feetSaved) { bone.position.copy(p); bone.quaternion.copy(q); }
     this.mixer.update(dt);
-    if (!ragOn) for (const [bone, p, q] of this.feetSaved) { p.copy(bone.position); q.copy(bone.quaternion); }
+    for (const [bone, p, q] of this.feetSaved) { p.copy(bone.position); q.copy(bone.quaternion); } // (ragdolled too: see Enemy.update)
     this.root.updateMatrixWorld(true);
+    if (!ragOn) seatFeet(this.feetSeat);
     // the body first (down on a knee, the landing dip), then the arms onto it: hands placed on something in the world
     // stay on it (the kneel used to lower the body after them and drag them off)
     this.applyKneelPose(dt);

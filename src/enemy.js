@@ -9,7 +9,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
-import { rotateBoneWorld, twoBoneIK, armLength, curlFingers, worldPos, gripHandle, fistCenter, LEG_HINGE, legIK } from './ik.js';
+import { rotateBoneWorld, twoBoneIK, armLength, curlFingers, worldPos, gripHandle, fistCenter, LEG_HINGE, legIK, seatFeet } from './ik.js';
 import { HealFx } from './bandage.js';
 import { createSword, createBow, createArrowMesh, setSwordGlint, SOCKETS, createSpear, createHammer, SPEAR_TIP, HAMMER_HEAD } from './weapons.js';
 import { POKE, TRIPLE, THROW as SPEAR_THROW, THROW_RELEASE as SPEAR_THROW_RELEASE, LooseSpear } from './spear.js';
@@ -17,7 +17,7 @@ import { SWING, SLAM, SLAM_HIT, HAMMER_CHAMBER, HURL, HURL_RELEASE, PICKUP, PICK
 import { STRONG_SKILL, newTactics, thinkStrong, afterAttack, strongDefenseCD, kickTarget, dodgeArrows } from './tactics.js';
 import { Gore, snapshotSkinned, raySnapshot, projectDecal, stainWeaponsAt, forgetStainable } from './gore.js';
 import { BodyStains } from './stains.js';
-import { Gibs } from './gibs.js';
+import { Gibs, fadeCopy, setFading } from './gibs.js';
 import { Ragdoll } from './ragdoll.js';
 import { makeVoice } from './audio.js';
 import { GUARD, SLASHES, STAB, STAB_CHAMBER, BLOCK, samplePose, keysFrom, clonePose } from './moves.js';
@@ -78,6 +78,14 @@ const RESERVE_PRESS = 2.9;         // a waiting fighter you walk up to fights yo
 const ROTATE_TIME = [12, 20];       // seconds at the front before someone fresh takes over
 const SQUAD_SPREAD = 1.95;         // radians between squads round the player
 const SPAWN_R = 30;                // waves arrive from this far out
+const SPAWN_NEAR_MIN = 7.5;         // a squad turning up close in fades in at least this far from you
+// how later waves turn up: out at the walls (and walk in), partway in, a short way off, or in the middle of the yard
+const SPAWN_STYLES = [['edge', 0.3], ['mid', 0.25], ['near', 0.25], ['centre', 0.2]];
+function pickStyle() {
+  let r = Math.random();
+  for (const [kind, p] of SPAWN_STYLES) { if ((r -= p) <= 0) return kind === 'edge' ? 'edge' : { kind }; }
+  return 'edge';
+}
 const SPAWN_IN = 1.4;              // seconds fading in
 
 // Combat AI
@@ -470,6 +478,7 @@ export class Enemy {
     this.procSaved = ['Abdomen', 'Torso', 'Chest', 'Head'].filter((n) => this.bones[n]).map((n) => [this.bones[n], this.bones[n].quaternion.clone()]);
     // the feet hang off the Root on this rig and the leg IK moves them; idle clips don't key them, so put them back
     this.feetSaved = ['FootL', 'FootR'].map((n) => model.getObjectByName(n)).filter(Boolean).map((b) => [b, b.position.clone(), b.quaternion.clone()]);
+    this.feetSeat = ['L', 'R'].map((s) => [model.getObjectByName('Foot' + s), model.getObjectByName(`LowerLeg${s}_end`)]).filter(([f, e]) => f && e);
     // arms (and fingers) are posed procedurally while attacking
     for (const n of ['UpperArmL', 'UpperArmR']) {
       this.bones[n]?.traverse((o) => { if (!this.procSaved.some(([b]) => b === o)) this.procSaved.push([o, o.quaternion.clone()]); });
@@ -580,15 +589,19 @@ export class Enemy {
     const rag = this.rag.active;
     const frozen = settled && rag && this.rag.asleep && this.rag.written; // a corpse at rest: the bones stay as they are
     if (!frozen) {
+      if (!settled) this.rag.preMixer(); // (settled: the mixer no longer runs, the ragdoll writes the bones it has)
       // undo last frame's procedural offsets (some clips don't key these bones, so they would accumulate)
       for (const [bone, q] of this.procSaved) bone.quaternion.copy(q);
       if (!rag) for (const [bone, p, q] of this.feetSaved) { bone.position.copy(p); bone.quaternion.copy(q); }
       if (!settled) this.mixer.update(dt);
       for (const [bone, q] of this.procSaved) q.copy(bone.quaternion);
-      if (!rag) for (const [bone, p, q] of this.feetSaved) { p.copy(bone.position); q.copy(bone.quaternion); }
+      // (saved while the ragdoll has the body too: the clip's feet, so getting up ends on the clip's standing feet and
+      // not on wherever they were when the fall began — a foot left up inside the shin)
+      for (const [bone, p, q] of this.feetSaved) { p.copy(bone.position); q.copy(bone.quaternion); }
     }
     this._moveRoot(dt);
     this.root.updateMatrixWorld(true);
+    if (!settled && !rag) seatFeet(this.feetSeat);
     if (!settled && !rag) this._procedural(dt);
     if (!settled) this._attackPose(dt);
     if (!settled && this.offBlade?.kind === 'rip') this._offBladePose();
@@ -1253,7 +1266,7 @@ export class Enemy {
   // Fading in as they arrive with a new wave.
   beginSpawnIn() {
     this.spawnIn = { t: 0 };
-    for (const m of this.materialsToDispose ?? []) { m.transparent = true; m.opacity = 0; m.needsUpdate = true; }
+    for (const m of this.materialsToDispose ?? []) { setFading(m, true); m.opacity = 0; } // (dithered: see gibs.js fadeCopy)
   }
   _updateSpawnIn(dt) {
     const S = this.spawnIn;
@@ -1262,7 +1275,7 @@ export class Enemy {
     for (const m of this.materialsToDispose ?? []) m.opacity = k * k;
     if (k < 0.75) { this.sword.visible = false; this.bow.group.visible = false; }
     if (k >= 1) {
-      for (const m of this.materialsToDispose ?? []) { m.transparent = false; m.opacity = 1; m.needsUpdate = true; }
+      for (const m of this.materialsToDispose ?? []) { setFading(m, false); m.opacity = 1; }
       this.spawnIn = null;
     }
   }
@@ -1333,7 +1346,7 @@ export class Enemy {
         const two = this.dualReady; // two blades to put in the way: they block far more
         if (this.defenseCD <= 0 && u < p.melee.active[0] && Math.random() < (this.tac ? 0.97 : two ? 1 - (1 - skill * 0.85) ** 2 : skill * 0.85)) {
           const canBlock = this.canBlockWith;
-          const kind = canBlock && Math.random() < (this.tac ? 0.8 : two ? 0.95 : 0.7) ? 'block' : this.tac ? 'side' : 'back';
+          const kind = canBlock && Math.random() < (this.tac ? 0.98 : two ? 0.95 : 0.7) ? 'block' : this.tac ? 'side' : 'back'; // (strong: a sword in hand meets every cut)
           let t = rand(0.03, 0.13);
           if (kind === 'block') {
             // time the guard so the cut lands early in it (a perfect block); less skill = sloppier timing
@@ -1352,7 +1365,7 @@ export class Enemy {
         const u = p.stateTime / p.melee.duration;
         if (this.defenseCD <= 0 && u < p.melee.active[0] && Math.random() < (this.tac ? 0.95 : skill * 0.55)) {
           const canBlock = this.canBlockWith;
-          const kind = canBlock && Math.random() < 0.6 ? 'block' : 'back';
+          const kind = canBlock && Math.random() < (this.tac ? 0.95 : 0.6) ? 'block' : 'back';
           const impact = (p.melee.active[0] + 0.25 * (p.melee.active[1] - p.melee.active[0]) - u) * p.melee.duration;
           ai.pending = { t: kind === 'block' ? Math.max(0.02, impact - BLOCK_AIM_T + rand(-1, 0.5) * (0.05 + 0.2 * (1 - skill))) : rand(0.02, 0.1), kind, melee: p.melee };
         }
@@ -1591,13 +1604,16 @@ export class Enemy {
     const chest = worldPos(this.bones.Chest ?? this.bones.Torso);
     const target = _v1.copy(p.position);
     target.y += p.airborne ? 1.0 : p.down ? 0.4 : 1.2;
+    // the strong: at the head when it can be hit (they're steady, or it's close), else centre of the body
+    const headBone = this.tac?.aimHead ? (p === this.mgr.player ? p.ik?.head : p.bones?.Head) : null;
+    if (headBone) target.copy(worldPos(headBone)).y += 0.05;
     const dist = chest.distanceTo(target);
     const t = dist / ENEMY_ARROW_SPEED;
     const pv = p === this.mgr.player ? p.vel : p.moveVel;
     target.x += pv.x * t * this.lead; target.z += pv.z * t * this.lead;
     target.y += 0.5 * 9.81 * t * t * 1.08;
     const settle = A.phase === 'hold' ? Math.exp(-A.holdT * 3) : 1;
-    const spread = dist * (0.011 + 0.02 * w) + 0.35 * settle;
+    const spread = this.tac ? dist * (0.003 + 0.012 * w) + 0.06 * settle : dist * (0.011 + 0.02 * w) + 0.35 * settle;
     target.addScaledVector(A.err, spread);
     this.aimPoint.lerp(target, 1 - Math.exp(-dt * 14));
   }
@@ -1609,7 +1625,7 @@ export class Enemy {
     const d = mgr.listener.distanceTo(this.position);
     this.sfx?.bowRelease?.(THREE.MathUtils.clamp(1.1 - d / 30, 0.25, 0.9));
     A.phase = 'idle'; A.draw = 0; A.releaseT = 0.3;
-    A.cooldown = rand(1.6, 2.8) * (1 + w);
+    A.cooldown = (this.tac ? rand(0.25, 0.5) : rand(1.6, 2.8)) * (1 + w); // (the strong: the next arrow as soon as it's on the string)
     A.shots++;
     mgr.lastShot[this.faction] = mgr.time;
     if (A.shots % 2 === 0 && Math.random() < 0.6) A.spotT = Math.min(A.spotT, rand(0.5, 1.5)); // don't stay predictable
@@ -1740,7 +1756,7 @@ export class Enemy {
     this.attack = a;
     this.prevHitTip = null;
     this.mgr.lastAttackT = this.mgr.time;
-    if (this.foe) this.foe.lastAttackedT = this.mgr.time;
+    if (this.foe) { this.foe.lastAttackedT = this.mgr.time; this.foe.lastAttackedBy = this; }
     if (a.kind === 'kick') {
       const k = this.actions.Kick_Right;
       this.play('Kick_Right', { fade: 0.1, once: true, timeScale: k ? k.getClip().duration / KICK_TIME : 1, restart: true });
@@ -2184,6 +2200,7 @@ export class Enemy {
     this.prevHitTip = tip;
     const blunt = a.kind === 'hswing' || a.kind === 'slam';
     if (vsEnemy) { this._hitEnemyFoe(a, player, segs, grip, tip, bladeDir, motion, blunt); return; }
+    if (player.invulnerable) a.dodged = true; // (rolled under it: the strong remember)
     for (const [p, q] of segs) {
       const hit = player.body.segmentHit(p, q, blunt ? 0.12 : 0.03);
       if (!hit) continue;
@@ -2205,6 +2222,7 @@ export class Enemy {
         type: blunt ? 'blunt' : a.kind === 'poke' ? 'stab' : a.kind, power: a.power, from: this.position.clone(), hit, dir, edge: this.edgeDir.clone(), attacker: this,
         skewer: a.kind === 'stab', blockable: a.kind !== 'stab', knockDown: a.kind === 'slam' || (a.kind === 'hswing' && Math.random() < 0.6),
       });
+      a.res = res;
       // the scissor cut across someone already weak (or that killed them): cut clean in half
       const waist = hit.point.y - player.position.y;
       if (a.finisher && res === 'hit' && (HALVE_PARTS.has(hit.part) || (waist > 0.8 && waist < 1.45 && (hit.part === 'arm' || hit.part === 'hand')))
@@ -3126,6 +3144,7 @@ export class Enemy {
     if (!this.alive || this.remote) return false;
     if (this.swordless) return true;
     if (this.tac && this.kit && !this.kit.sword && this.meleeKind !== 'sword') return true; // (back into the kit)
+    if (this.tac && this.kit?.sword && !this.sword2) return true; // the strong: whatever's in hand, a second blade to fight with two
     return this.meleeKind === 'sword' && !this.sword2 && !this.sword?.userData.emptyHand;
   }
   takeSword(mesh) {
@@ -3142,8 +3161,9 @@ export class Enemy {
       mesh.removeFromParent();
       (this.kitMeshes ??= {}).sword = mesh; this.kit.sword = true;
     } else {
-      this.sword2 = mesh; // two blades
+      this.sword2 = mesh; // two blades (hidden till the sword's in hand: the strong go straight to it)
       this.sword2Edge = new THREE.Vector3(-Math.cos(this.facing), 0, Math.sin(this.facing));
+      if (this.tac) { this.tac.combo = null; this.tac.comboCD = 0; this.tac.planT = 0; this.tac.kind = 'sword'; }
     }
     this.sfx?.weaponSwap?.('sword');
   }
@@ -3375,9 +3395,10 @@ export class Enemy {
       this.sfx?.enemyPain?.(1);
     } else this.deathHeld = null;
     const R = this.rag;
-    if (!R.active || R.recover) this._startRag(null, { alive: this.alive, drive: this.alive ? 5 : 0, fade: 0.3 });
+    // (no pull toward the death clip: it stands where they stood and ate the launch — they flopped down on the spot)
+    if (!R.active || R.recover) this._startRag(null, { alive: this.alive, drive: 0 });
     if (!R.active) { this.air = { vel: vel.clone(), t: 0, deathClip: true }; return true; }
-    R.alive = this.alive;
+    R.alive = this.alive; R.drive = 0;
     R.addVelocity(vel, 0.25);
     this.ragLaunched = this.time;
     return true;
@@ -3438,10 +3459,11 @@ export class Enemy {
     if (!this.alive || !im?.held || im.pinned || this.down || this.deathHeld || this.lifted || !L || L.enemy !== this || L.wall
       || pl.state !== 'impaled' || pl.drive || this.weakness > 0.85) { if (im) im.dawdle = 0; return; }
     im.dawdle = (im.dawdle ?? 0) + dt;
-    im.dawdleMax ??= rand(...OFF_BLADE_WAIT) * (1 + 0.8 * this.weakness);
+    im.dawdleMax ??= (this.tac ? rand(0.3, 0.55) : rand(...OFF_BLADE_WAIT)) * (1 + 0.8 * this.weakness);
     if (im.dawdle < im.dawdleMax) return;
     const r = Math.random();
-    this._startOffBlade(im.force ?? (r < 0.4 ? 'rip' : r < 0.72 ? 'kickKeep' : 'kickOut'));
+    // the strong: a boot sends him down and his sword stays in them, to be pulled out and kept (two blades)
+    this._startOffBlade(im.force ?? (this.tac ? 'kickKeep' : r < 0.4 ? 'rip' : r < 0.72 ? 'kickKeep' : 'kickOut'));
   }
   _startOffBlade(kind) {
     this.offBlade = { kind, t: 0, hit: false, slid: 0, done: false };
@@ -3892,7 +3914,7 @@ export class Enemy {
     const swap = (o) => {
       if (!o.isMesh && !o.isPoints) return;
       const mats = Array.isArray(o.material) ? o.material : [o.material];
-      const clones = mats.map((m) => { const c = m.clone(); c.transparent = true; c.depthWrite = m.depthWrite; this.fadeMats.push([c, m.opacity ?? 1]); return c; });
+      const clones = mats.map((m) => { const c = fadeCopy(m); this.fadeMats.push([c, m.opacity ?? 1]); return c; });
       o.material = Array.isArray(o.material) ? clones : clones[0];
       o.castShadow = false;
     };
@@ -4137,12 +4159,20 @@ export class EnemyManager {
     const order = [...Array(n).keys()].sort(() => Math.random() - 0.5);
     const archerSet = new Set(order.slice(0, archers));
     const perSquad = Array(squads).fill(0);
+    // where each squad turns up (later waves): not always out at the walls — sometimes in the middle of the yard, a
+    // short way off, or partway in, so there's no long walk to find them
+    const style = Array.from({ length: squads }, () => pickStyle());
     for (let i = 0; i < n; i++) {
       const squad = i % squads, k = perSquad[squad]++;
       let pos;
       if (first && n <= 3) {
         const off = (i - (n - 1) / 2) * 2.2;
         pos = new THREE.Vector3(this.spawnPoint.x + off, 0, this.spawnPoint.z - (i % 2) * 1.6 - Math.abs(off) * 0.25);
+      } else if (!first && style[squad] !== 'edge') {
+        const a = base + SQUAD_OFFSETS[squad] * 0.45;
+        const c = (style[squad].c ??= this._spawnSpot(P, style[squad], a));
+        const ka = k * 2.39996 + squad, kr = k ? 1.6 + 0.5 * Math.sqrt(k) : 0; // (a loose knot round the spot)
+        pos = new THREE.Vector3(c.x + Math.sin(ka) * kr, 0, c.z + Math.cos(ka) * kr);
       } else {
         const a = base + SQUAD_OFFSETS[squad] * 0.45 + (k - 1.5) * 0.09;
         const r = (first ? Math.max(12, Math.hypot(this.spawnPoint.x - P.x, this.spawnPoint.z - P.z)) : SPAWN_R) + (k % 3) * 1.8;
@@ -4150,6 +4180,23 @@ export class EnemyManager {
       }
       this.waveQueue.push({ t: first ? i * 0.05 : i * 0.32, pos, squad, archer: archerSet.has(i), fade: !first || n > 3 });
     }
+  }
+
+  // A clear spot for a squad to fade in at: 'near' (a short way off you, in the open), 'mid' (partway out), 'centre'
+  // (the middle of the yard). Never right on top of you, never in a tree or a wall.
+  _spawnSpot(P, style, a) {
+    const H = (this.world.bounds?.half ?? 27) - 2, cols = this.world.colliders ?? [];
+    const ok = (x, z) => Math.max(Math.abs(x), Math.abs(z)) < H && Math.hypot(x - P.x, z - P.z) > SPAWN_NEAR_MIN
+      && cols.every((c) => Math.hypot(c.x - x, c.z - z) > c.r + 1.6)
+      && this._enemies.every((e) => !e.alive || Math.hypot(e.position.x - x, e.position.z - z) > 3);
+    for (let i = 0; i < 40; i++) {
+      let x, z;
+      const b = a + rand(-0.9, 0.9) * (1 + i / 20);
+      if (style.kind === 'centre') { const r = rand(0, 7 + i * 0.2), t = rand(0, Math.PI * 2); x = Math.sin(t) * r; z = Math.cos(t) * r; }
+      else { const r = style.kind === 'near' ? rand(8, 12) : rand(13, 19); x = P.x + Math.sin(b) * r; z = P.z + Math.cos(b) * r; }
+      if (ok(x, z)) return { x, z };
+    }
+    return { x: P.x + Math.sin(a) * 14, z: P.z + Math.cos(a) * 14 }; // (spawn() confines it to the yard)
   }
 
   _spawnQueued(dt) {
@@ -4213,7 +4260,8 @@ export class EnemyManager {
     if (f === this.player && f.state === 'down' && f.stateTime < DOWN_GRACE) return false; // a moment to start getting up
     if (e.ai.riposte) return true;
     const pair = punish && f === this.player && this.isPunisher(e); // someone on his knees: the nearest two may both go in
-    if (this.time - (f.lastAttackedT ?? -10) < (pair ? 0.25 : punish ? 0.35 : 0.85)) return false;
+    const own = !!e.tac && f.lastAttackedBy === e; // (the strong's own next blow in a combo: no waiting on itself)
+    if (this.time - (f.lastAttackedT ?? -10) < (own ? 0.05 : pair ? 0.25 : punish ? 0.35 : 0.85)) return false;
     for (const o of this._enemies) {
       if (o !== e && o.alive && o.foe === f && o.attack && (o.attack.u < o.attack.active[1] || o.attack.hold) && !(pair && this.isPunisher(o))) return false;
     }
@@ -4305,7 +4353,7 @@ export class EnemyManager {
     const fade = (m) => {
       if (seen.has(m)) return seen.get(m);
       const f = mine.has(m) ? m : m.clone();
-      f.transparent = true; f.needsUpdate = true;
+      if (!f.transparent) { f.alphaHash = true; f.needsUpdate = true; } // (dithered, like bodies: gibs.js fadeCopy)
       l.mats.push([f, f.opacity ?? 1]);
       seen.set(m, f);
       return f;
@@ -4700,7 +4748,7 @@ export class EnemyManager {
       if (e.ai.pluck) continue;
       const item = this.stuckIn(e);
       if (!item) continue;
-      if (!e.ai.pluckAt) { e.ai.pluckAt = this.time + rand(...PLUCK_WAIT) * (1 + e.weakness); continue; }
+      if (!e.ai.pluckAt) { e.ai.pluckAt = this.time + (e.tac && item.kind === 'sword' ? rand(0.05, 0.25) : rand(...PLUCK_WAIT)) * (1 + e.weakness); continue; } // (the strong: your sword's theirs now)
       if (this.time < e.ai.pluckAt) continue;
       if (item.kind === 'sword' && !e.down && !e.attack && !e.roll && e.reactT <= 0 && this._canReachStuck(e, item)) {
         if (e.ai.care) this.endCare(e, true);

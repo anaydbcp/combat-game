@@ -15,21 +15,32 @@ const rand = (a, b) => a + Math.random() * (b - a);
 const smooth = (k) => k * k * (3 - 2 * k);
 const _v = new THREE.Vector3(), _q = new THREE.Quaternion();
 
-// Turns everything under `root` see-through (on copies of the materials, so nothing shared fades with it), and back.
+// A copy of a material that can fade (its opacity), for bodies. Solid surfaces fade dithered (alphaHash): still drawn
+// as opaque, in depth order. Made see-through (`transparent`) instead, a body's parts (torso, shoulders, neck, head
+// are separate meshes on the same spot) were sorted against each other in an order that flipped from frame to frame,
+// so whole parts dropped out and came back at different moments while it faded.
+export function fadeCopy(m) {
+  const c = m.clone();
+  // (a shader tweak set on the material itself doesn't come along with clone(): blood stains, wounds)
+  if (Object.hasOwn(m, 'onBeforeCompile')) c.onBeforeCompile = m.onBeforeCompile;
+  if (Object.hasOwn(m, 'customProgramCacheKey')) c.customProgramCacheKey = m.customProgramCacheKey;
+  if (!m.transparent) c.alphaHash = true; // (decals and the like are see-through already: they just fade)
+  return c;
+}
+// The same on a material in place (fading in), and back to solid.
+export function setFading(m, on) {
+  if (m.transparent && !m.alphaHash) return;
+  if (m.alphaHash !== on) { m.alphaHash = on; m.needsUpdate = true; }
+}
+
+// Fades everything under `root` (on copies of the materials, so nothing shared fades with it), and back.
 export class BodyFade {
   constructor(root) {
     this.list = [];
     root.traverse((o) => {
       if (!(o.isMesh || o.isPoints) || !o.material) return;
       const orig = o.material, mats = Array.isArray(orig) ? orig : [orig];
-      const clones = mats.map((m) => {
-        const c = m.clone();
-        // (a shader tweak set on the material itself doesn't come along with clone())
-        if (Object.hasOwn(m, 'onBeforeCompile')) c.onBeforeCompile = m.onBeforeCompile;
-        if (Object.hasOwn(m, 'customProgramCacheKey')) c.customProgramCacheKey = m.customProgramCacheKey;
-        c.transparent = true;
-        return [c, m.opacity ?? 1];
-      });
+      const clones = mats.map((m) => [fadeCopy(m), m.opacity ?? 1]);
       o.material = Array.isArray(orig) ? clones.map((c) => c[0]) : clones[0][0];
       this.list.push({ o, orig, clones, shadow: o.castShadow });
       o.castShadow = false;
@@ -449,7 +460,7 @@ export class Gibs {
     if (p.own && !p.fading) {
       p.fading = true;
       p.obj.traverse((o) => { if (o.isMesh) o.castShadow = false; });
-      for (const m of p.own.mats) { m.transparent = true; m.needsUpdate = true; }
+      for (const m of p.own.mats) setFading(m, true); // (dithered: a see-through part showed its own insides through it)
     }
     if (p.own) for (const m of p.own.mats) m.opacity = 1 - k;
     p.obj.updateMatrixWorld(true);

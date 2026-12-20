@@ -39,7 +39,12 @@ const META_RATE = 0.5;
 const INTERP_DELAY = 110;      // ms behind the newest snapshot
 const PERFECT_T = 0.15;        // seconds into a block that still counts as a perfect block (player.js PERFECT_BLOCK)
 const ENEMY_PERFECT_T = 0.12;  // enemy.js PERFECT_BLOCK_T
-const POSED_BONES = 3;         // bones whose position is sent too (Root, Body, Hips); the rest only rotate
+// bones whose position is sent too; the rest only rotate. The feet hang off the Root in this rig and the ragdoll / leg
+// IK move them, and the clips move the shoulders: with only Root/Body/Hips sent, a body lying on someone else's screen
+// had its feet back where it had stood (legs stretched across the ground) and its shoulders off the chest.
+const POSED_NAMES = ['Root', 'Body', 'Hips', 'ShoulderL', 'ShoulderR', 'FootL', 'FootR'];
+const POSED_BONES = POSED_NAMES.length;
+const posedOf = (bones) => (bones._posed ??= POSED_NAMES.map((n) => Math.max(0, bones.findIndex((b) => b.name === n))));
 const WEAPON_SLOTS = ['sword', 'spear', 'hammer', 'bow'];
 const F = { dead: 1, blocking: 2, inv: 4, down: 8, ghost: 16, aiming: 32, kneel: 64 };
 const EF = { alive: 1, gibbed: 2, blocking: 4, down: 8, kneel: 16 };
@@ -68,7 +73,7 @@ function writeRec(dv, o, root, model, bones, weapons) {
   f(root.quaternion.x); f(root.quaternion.y); f(root.quaternion.z); f(root.quaternion.w); f(root.scale.x);
   f(model.position.x); f(model.position.y); f(model.position.z);
   f(model.quaternion.x); f(model.quaternion.y); f(model.quaternion.z); f(model.quaternion.w); f(model.scale.x);
-  for (let i = 0; i < POSED_BONES; i++) { const p = bones[i].position; f(p.x); f(p.y); f(p.z); }
+  for (const i of posedOf(bones)) { const p = bones[i].position; f(p.x); f(p.y); f(p.z); }
   for (const b of bones) {
     const q = b.quaternion;
     dv.setInt16(o, Math.round(q.x * 32767), true); dv.setInt16(o + 2, Math.round(q.y * 32767), true);
@@ -181,10 +186,10 @@ class Puppet {
     this.model.position.set(lerp(P[8], Q[8]), lerp(P[9], Q[9]), lerp(P[10], Q[10]));
     this.model.quaternion.slerpQuaternions(_q1.fromArray(P, 11), _q2.fromArray(Q, 11), k);
     this.model.scale.setScalar(Q[15]);
-    const bl = this.bonesList;
+    const bl = this.bonesList, posed = posedOf(bl);
     for (let i = 0; i < POSED_BONES; i++) {
       const j = 16 + i * 3;
-      bl[i].position.set(lerp(P[j], Q[j]), lerp(P[j + 1], Q[j + 1]), lerp(P[j + 2], Q[j + 2]));
+      bl[posed[i]].position.set(lerp(P[j], Q[j]), lerp(P[j + 1], Q[j + 1]), lerp(P[j + 2], Q[j + 2]));
     }
     for (let i = 0; i < bl.length; i++) bl[i].quaternion.slerpQuaternions(_q1.fromArray(A.bq, i * 4), _q2.fromArray(B.bq, i * 4), k).normalize();
     this.weapons.forEach((mesh, slot) => {

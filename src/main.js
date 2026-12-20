@@ -819,5 +819,14 @@ frame();
 if (!JOIN_ONLY) window.game = {
   THREE, scene, camera, player, world, cam, arrows, renderer, input, audio, enemies, mp,
   testHit: (type = 'slash', damage = 20) => player.receiveAttack({ type, damage, from: player.position.clone().add(player.forwardVec().multiplyScalar(1.5)) }),
+  // (sim.war: a faction war straight away, you watching; nothing saved to the menu's choices)
+  startWar: ({ red = 6, blue = 6, skill = 'weak', side = 'spectate' } = {}) => {
+    warSetup = false;
+    enemies.mode = 'war'; enemies.playerSide = side;
+    enemies.setFactionSize('red', red); enemies.setFactionSize('blue', blue);
+    enemies.setSkill('red', skill); enemies.setSkill('blue', skill);
+    applyMode();
+  },
+  startFight: () => { warSetup = false; enemies.mode = 'fight'; applyMode(); }, // (sim.start after a sim.war: you're back in your body)
 };
 if (import.meta.env.DEV) import('./sim.js').then((m) => m.installSim(window.game));

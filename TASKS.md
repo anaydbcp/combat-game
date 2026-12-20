@@ -651,3 +651,80 @@ Order = most fun first (user's call: new weapons, bandaging, enemy behaviour fir
   blade in you never turns more than 0.5 rad in a frame.
   The enemy's own (hidden) placeholder sword still flips when its pose fades, but it's invisible at that moment.
 - `npm run build` passes, no console errors.
+
+### Strong AI = a genius: combos, sword steal, head shots; varied wave spawns (2026-12-19, user request)
+- User rule unchanged: no stat changes (damage, health, speeds, swing/swap/draw times). Only choices and timing.
+- **Combos** (tactics.js, under thinkStrong). A combo is a named list of steps. Each step waits for its moment and gives up if it never comes.
+  - Steps: `equip`, `roll` (back/in/side), `hop`, `range`, `strike` (slash idx / stab / kick / poke / triple / hswing / slam), `throw`, `shoot`, `jumpSlam`, `bait`, `wait`.
+  - There are about 30 combos, for example: storm (roll back, arrow at the head, spear thrown, hammer jump), boot-thrust, cut-cut-thrust, flurry (only when your block is on cooldown), twin-fangs / twin-skewer (dual), riposte (bait a swing, perfect block, thrust), read-the-roll, javelin-charge, guard-smasher, leaping-maul, hurl-and-skewer, double-javelin, arrow-maul, double-tap, hop-shot, and finishers (fin-sky / fin-maul / fin-thrust / fin-javelin / fin-arrow).
+- **Judgement:** `pickCombo` scores each combo by:
+  - range;
+  - kit;
+  - what's in hand (swapping inside your reach is heavily penalised unless the combo starts with a roll back);
+  - your state;
+  - your habits (`watch()`: aggression, guard, roller, archer, per foe on `foe._read`, shared by every strong AI);
+  - what has already worked on you (`learn`, per combo);
+  - recency (never the same combo twice running).
+  - Scores are squared, so the good choices win much more often.
+  - A combo is dropped when it stops making sense (foe changed, foe went down mid-combo and the step isn't a finisher).
+- **Rules inside combos:**
+  - Strikes never start into your incoming swing or while you roll (they wait for the recovery).
+  - Cuts wait out a raised guard; thrusts, kicks and mauls go through it.
+  - Strikes don't swing from too close.
+  - Finishers on someone lying down stand past the head along the body (`lyingLine`), so the overhead / jump slam lands on the trunk.
+  - `canAttack` no longer makes a strong AI wait on its own previous blow (`foe.lastAttackedBy`); the one-swing-at-a-time rule still holds between fighters.
+- **Deflection:** a strong AI with a sword blocks 98% of read cuts (was 80%) and 95% of read pokes. The timing was already perfect-block, which opens the riposte. A riposte is a thrust 70% of the time.
+- **Your sword:** a strong AI held on your blade boots you off after 0.3–0.55 s and always keeps the sword in itself (`kickKeep`). It pulls it out almost at once and keeps it as `sword2` whatever it holds (`canTakeSword`). Then it switches to its sword and fights dual (twin combos, sword weight x2.5).
+- **Bow:** a strong AI aims at the head (Head bone) when you're steady (under 1.6 m/s, aiming, blocking or down) or within 9 m; otherwise at the chest. Spread is much tighter (dist·0.003 + 0.06·settle). It draws the next arrow 0.25–0.5 s after a shot. Draw time is unchanged.
+- **Roles:** reserves waiting in the ring don't combo. War-party archers only play ranged combos (`RANGED_STEPS`).
+- **Spawns** (later waves): each squad picks a style. 30% edge (as before), 25% mid (13–19 m), 25% near (8–12 m), 20% centre of the yard. Spots stay clear of colliders and other fighters, and at least 7.5 m from you (`_spawnSpot`). They fade in.
+- **Dev:** `e.tac.log` lists each combo and how it ended. `e.tac.combo` is the one running.
+- **Tested (browser sim):**
+  - strong 1v1 strong vs weak: won in 20 s;
+  - strong vs weak 3v3: 3 left;
+  - hop-shot / double-tap at 14 m: 3 of 5 arrows hit, 2 of them to the head, against a target moving side to side;
+  - leaping maul knocks you down, fin-sky explodes you in 2–3 s;
+  - impale a hammer-holding strong AI: it kicks you off, keeps and pulls your sword, goes dual and double-thrusts you;
+  - 3 strong AIs over 45 s: 18 different combos, no console errors;
+  - spawn spread checked over 10 waves.
+  - `npm run build` passes.
+
+### Graphics bugs: ragdolls flying / floating, parts dropping out, bent-over bodies; sim tools for graphics testing (2026-12-19, user request)
+- **Sim (dev only, src/sim.js):** `sim.watch()` is a per-frame glitch monitor over every fighter (you, enemies, players online). It flags:
+  NaN bones; stretched bones (feet measured from the knee, since this rig hangs them off the Root); hidden or see-through parts on
+  the living (not while fading in); dead bodies floating (> 0.25 m) or sunk; the drawn hips off the ragdoll; ragdoll
+  particles faster than 12 m/s (30 m/s just after a launch); pelvis too high; a sleeping ragdoll in the air; living fighters
+  bent more than 28° while idle or moving. `sim.report()` / `sim.glitches` hold the results, with each body's state flags.
+  Also: `sim.stress(s)` (deaths by every means, watched), `sim.war(r, b, skill)` (a war, you watching; `sim.start()` brings you back),
+  `sim.stage()` (one of each state in a line), `sim.look(e)`, `sim.slow(k)`, `sim.clean()`. main.js exposes `game.startWar` / `game.startFight`.
+- **Flying ragdolls (ragdoll.js):** in Verlet every position correction becomes velocity.
+  - The pull toward the death clip (lerping p only) turned the gap into speed, and the body shot off when the pull ended.
+    The drive now blends velocity toward the clip's own motion (`tv`) and closes the gap without adding speed.
+  - Constraints fighting on a hard landing pumped bodies up to 30–90 m/s. Now no particle leaves the solve faster than
+    it went in (+0.4 m/s slack), and speed is capped at 24 m/s.
+  - Measured before → after: a 6 m/s launch travelled 37 m → 1.5 m; a plain corpse peaked at 26 m/s after landing →
+    about 6 m/s, from limbs settling.
+- **Ragdoll started metres off:** `start()` updated the model's matrices but not the root's, so a body killed or knocked down on the frame its root moved
+  began where it had stood. In sim spawns that was 1.8–3.6 m; then it was yanked across. It now updates from the root.
+- **Launches:** `_launchRag` no longer pulls toward the Death clip, which ate the launch (they flopped on the spot).
+- **Bent over after getting up:** bones the clips don't key (Abdomen, Hips, Neck, shoulders) kept what the ragdoll wrote into them.
+  You stood up with about 10° of the lying pose left in the spine, and it was never cleared.
+  `Ragdoll.preMixer()` (player + enemy, before the mixer) puts every bone back to rest while the ragdoll has the body, and once more after it lets go.
+  Checked: 3 knock-downs and get-ups leave no bone more than 3° off the fresh idle.
+- **Feet off the legs:** in a blend between a clip that keys the feet (runs) and one that doesn't (idles), the foot drifted up to 15 cm off
+  the end of the shin. `seatFeet` (ik.js) puts each foot on its shin end after the mixer (player + enemy, not while ragdolled).
+  feetSaved is now also saved while ragdolled, so getting up ends on the clip's feet.
+- **Parts dropping out while fading:** corpses, the player's / online players' dead bodies, new waves fading in, gib parts and sinking weapons
+  were made `transparent`. A body's meshes (torso, shoulders, neck, head) were then sorted against each other in an order
+  that flipped from frame to frame, so whole parts vanished and came back at different moments.
+  They now fade dithered (`alphaHash`, gibs.js `fadeCopy` / `setFading`). Enemy corpse fades also keep the blood/wound shader tweaks, which clone() dropped.
+- **Online:** only Root/Body/Hips positions were sent, so a ragdolled body on someone else's screen had its feet back where they had stood
+  (legs stretched) and its shoulders off the chest. Now Root, Body, Hips, both shoulders and both feet are sent (`POSED_NAMES`).
+  The pose format changed: host and joiners need the same build (push so Pages matches).
+- Tested (browser sim):
+  - `sim.stress(40)` before: 400 fly, 1000 mesh≠rag, 190 float, 240 sunk, 110 high frames.
+  - After, three runs: one clean; one with 3 brief transients; one with a single body high in the air for ~5 s (recorded before
+    the monitor kept state flags, not reproduced since).
+  - A 6 v 6 war watched for 40 s: nothing flagged.
+  - Player run/strafe/stop blends: foot gap 0.000.
+  - `npm run build` passes, no console errors.
